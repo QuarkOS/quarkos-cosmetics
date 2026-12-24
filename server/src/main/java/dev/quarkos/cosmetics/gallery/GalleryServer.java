@@ -17,6 +17,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.time.Clock;
+import java.util.Enumeration;
 import java.util.List;
 import java.util.Map;
 
@@ -35,7 +36,7 @@ public final class GalleryServer {
         this.config = config;
         this.json = new Jsons(config.limits().maxUploadBytes());
         this.sessions = new SessionService(store, mojang, clock, config.sessionTtl(), config.challengeTtl());
-        this.gallery = new GalleryService(store, new ModelValidator(config.limits()), config, clock);
+        this.gallery = new GalleryService(store, new ModelValidator(config.limits()), config, clock, this.json);
         this.indexHtml = resource("/public/index.html");
         this.openApi = resource("/openapi.yaml");
     }
@@ -58,7 +59,7 @@ public final class GalleryServer {
             cfg.http.strictContentTypes = false;
             cfg.http.defaultContentType = "application/json; charset=utf-8";
             cfg.http.maxRequestSize = Math.max(8192L, uploadCap);
-            cfg.http.compressionStrategy = CompressionStrategy.NONE;
+            cfg.http.compressionStrategy = CompressionStrategy.GZIP;
             cfg.router.ignoreTrailingSlashes = false;
             cfg.router.treatMultipleSlashesAsSingleSlash = false;
             cfg.router.caseInsensitiveRoutes = false;
@@ -111,7 +112,7 @@ public final class GalleryServer {
                 ctx.header("Location", String.valueOf(created.get("href")));
                 writeJson(ctx, 201, created);
             });
-            cfg.routes.get("/v1/cosmetics/{id}", ctx -> writeJson(ctx, 200, gallery.get(ctx.pathParam("id"))));
+            cfg.routes.get("/v1/cosmetics/{id}", ctx -> writeCosmetic(ctx, gallery.getSerialized(ctx.pathParam("id"))));
             cfg.routes.post("/v1/cosmetics/{id}/reports", ctx -> {
                 StoredSession session = sessions.require(ctx.header("Authorization"));
                 writeJson(ctx, 201, gallery.report(session, ctx.pathParam("id"), jsonBody(ctx, 8192)));
@@ -250,6 +251,69 @@ public final class GalleryServer {
         }
         String charset = MimeTypes.getCharsetFromContentType(header);
         return charset == null || charset.equalsIgnoreCase("utf-8");
+    }
+
+    private void writeCosmetic(Context ctx, GalleryService.CachedCosmetic cosmetic) {
+        if (Boolean.TRUE.equals(ctx.attribute(WROTE))) {
+            return;
+        }
+        ctx.attribute(WROTE, Boolean.TRUE);
+        ctx.header("ETag", cosmetic.etag());
+        ctx.header("Cache-Control", "public, max-age=0, must-revalidate");
+        ctx.header("Vary", "Accept-Encoding");
+        ctx.header("X-Content-Type-Options", "nosniff");
+        if (matchesIfNoneMatch(ctx, cosmetic.etag())) {
+            ctx.status(304);
+            return;
+        }
+        ctx.status(200);
+        ctx.contentType("application/json; charset=utf-8");
+        ctx.result(cosmetic.jsonBytes());
+    }
+
+    private static boolean matchesIfNoneMatch(Context ctx, String strongEtag) {
+        Enumeration<String> headers = ctx.req().getHeaders("If-None-Match");
+        if (headers == null) {
+            return false;
+        }
+        while (headers.hasMoreElements()) {
+            if (etagListMatches(headers.nextElement(), strongEtag)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean etagListMatches(String header, String strongEtag) {
+        if (header == null || header.isBlank()) {
+            return false;
+        }
+        int start = 0;
+        boolean inQuotes = false;
+        for (int i = 0; i <= header.length(); i++) {
+            char c = i < header.length() ? header.charAt(i) : ',';
+            if (c == '"' && (i == 0 || header.charAt(i - 1) != '\\')) {
+                inQuotes = !inQuotes;
+            } else if (c == ',' && !inQuotes) {
+                String token = header.substring(start, i).trim();
+                if (etagTokenMatches(token, strongEtag)) {
+                    return true;
+                }
+                start = i + 1;
+            }
+        }
+        return false;
+    }
+
+    private static boolean etagTokenMatches(String token, String strongEtag) {
+        if (token.isEmpty()) {
+            return false;
+        }
+        if ("*".equals(token)) {
+            return true;
+        }
+        String candidate = token.startsWith("W/") ? token.substring(2).trim() : token;
+        return strongEtag.equals(candidate);
     }
 
     private void writeJson(Context ctx, int status, Object body) {

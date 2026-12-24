@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import dev.quarkos.cosmetics.gallery.ApiException;
 import dev.quarkos.cosmetics.gallery.GalleryConfig;
 import dev.quarkos.cosmetics.gallery.Ids;
+import dev.quarkos.cosmetics.gallery.Jsons;
 import dev.quarkos.cosmetics.gallery.Slots;
 import dev.quarkos.cosmetics.gallery.store.GalleryStore;
 import dev.quarkos.cosmetics.gallery.store.StoredCosmetic;
@@ -11,10 +12,14 @@ import dev.quarkos.cosmetics.gallery.store.StoredEquipment;
 import dev.quarkos.cosmetics.gallery.store.StoredReport;
 import dev.quarkos.cosmetics.gallery.store.StoredSession;
 
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -32,16 +37,28 @@ public final class GalleryService {
             "accessToken", "access_token", "password", "likes", "like", "followers", "following", "price", "premium"
     );
 
+    private static final int MAX_CACHE_ENTRIES = 256;
+    private static final long MAX_CACHE_BYTES = 16L * 1024L * 1024L;
+
+    public record CachedCosmetic(byte[] jsonBytes, String etag) {
+    }
+
     private final GalleryStore store;
     private final ModelValidator validator;
     private final GalleryConfig config;
     private final Clock clock;
+    private final Jsons json;
+    private final Object cacheLock = new Object();
+    private final LinkedHashMap<String, CachedCosmetic> cosmeticCache = new LinkedHashMap<>(64, 0.75f, true);
+    private long cachedBytes = 0L;
+    private long takedownGeneration = 0L;
 
-    public GalleryService(GalleryStore store, ModelValidator validator, GalleryConfig config, Clock clock) {
+    public GalleryService(GalleryStore store, ModelValidator validator, GalleryConfig config, Clock clock, Jsons json) {
         this.store = store;
         this.validator = validator;
         this.config = config;
         this.clock = clock;
+        this.json = json;
     }
 
     public Map<String, Object> info() {
@@ -165,6 +182,33 @@ public final class GalleryService {
         Map<String, Object> body = summary(cosmetic);
         body.put("model", cosmetic.model());
         return body;
+    }
+
+    public CachedCosmetic getSerialized(String id) {
+        if (!Ids.COSMETIC_ID.matcher(id).matches()) {
+            throw new ApiException(400, "validation_failed", "Cosmetic id is not valid.");
+        }
+        long generationBeforeLoad;
+        synchronized (cacheLock) {
+            CachedCosmetic hit = cosmeticCache.get(id);
+            if (hit != null) {
+                return hit;
+            }
+            generationBeforeLoad = takedownGeneration;
+        }
+        StoredCosmetic cosmetic = requirePublic(id);
+        Map<String, Object> body = summary(cosmetic);
+        body.put("model", cosmetic.model());
+        byte[] bytes = json.write(body);
+        String etag = strongEtag(bytes);
+        CachedCosmetic cached = new CachedCosmetic(bytes, etag);
+        synchronized (cacheLock) {
+            if (takedownGeneration != generationBeforeLoad && !stillPublic(id)) {
+                throw new ApiException(404, "not_found", "That cosmetic is not in the gallery.");
+            }
+            putCacheLocked(id, cached);
+        }
+        return cached;
     }
 
     public Map<String, Object> equip(StoredSession session, JsonNode body) {
@@ -334,6 +378,44 @@ public final class GalleryService {
         store.saveCosmetic(hidden);
         store.stripModel(hidden);
         store.clearEquipped(cosmetic.id());
+        synchronized (cacheLock) {
+            takedownGeneration++;
+            evictCacheLocked(cosmetic.id());
+        }
+    }
+
+    private void putCacheLocked(String id, CachedCosmetic entry) {
+        long entryBytes = entry.jsonBytes().length;
+        if (entryBytes > MAX_CACHE_BYTES) {
+            return;
+        }
+        CachedCosmetic previous = cosmeticCache.put(id, entry);
+        if (previous != null) {
+            cachedBytes -= previous.jsonBytes().length;
+        }
+        cachedBytes += entryBytes;
+        Iterator<Map.Entry<String, CachedCosmetic>> it = cosmeticCache.entrySet().iterator();
+        while ((cosmeticCache.size() > MAX_CACHE_ENTRIES || cachedBytes > MAX_CACHE_BYTES) && it.hasNext()) {
+            Map.Entry<String, CachedCosmetic> eldest = it.next();
+            cachedBytes -= eldest.getValue().jsonBytes().length;
+            it.remove();
+        }
+    }
+
+    private void evictCacheLocked(String id) {
+        CachedCosmetic removed = cosmeticCache.remove(id);
+        if (removed != null) {
+            cachedBytes -= removed.jsonBytes().length;
+        }
+    }
+
+    private static String strongEtag(byte[] bytes) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            return "\"" + HexFormat.of().formatHex(digest.digest(bytes)) + "\"";
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 is unavailable.", ex);
+        }
     }
 
     private StoredCosmetic requirePublic(String id) {
