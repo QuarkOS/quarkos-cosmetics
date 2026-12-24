@@ -1,5 +1,6 @@
 package dev.quarkos.cosmetics.gallery.store;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.quarkos.cosmetics.gallery.Jsons;
@@ -13,6 +14,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -28,6 +30,7 @@ public final class GalleryStore {
     private final Jsons json;
     private final SecureRandom random = new SecureRandom();
     private final Object lock = new Object();
+    private final Map<String, String> statusById = new HashMap<>();
 
     public GalleryStore(Path root, Jsons json) throws IOException {
         this.root = root;
@@ -76,6 +79,7 @@ public final class GalleryStore {
     public void saveCosmetic(StoredCosmetic cosmetic) {
         synchronized (lock) {
             write(cosmeticPath(cosmetic.id()), cosmetic);
+            statusById.put(cosmetic.id(), normalizeStatus(cosmetic.status()));
         }
     }
 
@@ -85,7 +89,34 @@ public final class GalleryStore {
             if (!Files.isRegularFile(path)) {
                 return Optional.empty();
             }
-            return Optional.ofNullable(read(path, StoredCosmetic.class));
+            StoredCosmetic cosmetic = read(path, StoredCosmetic.class);
+            if (cosmetic != null) {
+                statusById.put(id, normalizeStatus(cosmetic.status()));
+            }
+            return Optional.ofNullable(cosmetic);
+        }
+    }
+
+    public boolean isCosmeticPublic(String id) {
+        if (id == null) {
+            return false;
+        }
+        synchronized (lock) {
+            String cached = statusById.get(id);
+            if (cached != null) {
+                return "public".equals(cached);
+            }
+            Path path = cosmeticPath(id);
+            if (!Files.isRegularFile(path)) {
+                return false;
+            }
+            CosmeticStatus parsed = read(path, CosmeticStatus.class);
+            if (parsed == null) {
+                return false;
+            }
+            String status = normalizeStatus(parsed.status());
+            statusById.put(id, status);
+            return "public".equals(status);
         }
     }
 
@@ -200,6 +231,7 @@ public final class GalleryStore {
                     empty
             );
             write(cosmeticPath(cosmetic.id()), stripped);
+            statusById.put(cosmetic.id(), normalizeStatus(stripped.status()));
         }
     }
 
@@ -271,5 +303,13 @@ public final class GalleryStore {
         } catch (IOException ex) {
             throw new IllegalStateException("Could not delete " + path.getFileName(), ex);
         }
+    }
+
+    private static String normalizeStatus(String status) {
+        return status == null ? "" : status;
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private record CosmeticStatus(String status) {
     }
 }

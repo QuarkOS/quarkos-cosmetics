@@ -276,6 +276,49 @@ class GalleryServerTest {
         assertTrue(wearing.json.path("slots").path("back").isNull());
     }
 
+    @Test
+    void equipmentReflectsTakedownsAndSurvivesRestart() throws Exception {
+        String ada = signIn("Ada", ADA);
+        String bea = signIn("Bea", BEA);
+        String cam = signIn("Cam", CAM);
+
+        String hatId = send("POST", "/v1/cosmetics", modelBody("Hat", "hat"), ada).json.get("id").asText();
+        String earsId = send("POST", "/v1/cosmetics", modelBody("Ears", "ears"), ada).json.get("id").asText();
+        String tailId = send("POST", "/v1/cosmetics", modelBody("Tail", "tail"), ada).json.get("id").asText();
+
+        assertEquals(200, send("PUT", "/v1/equipment",
+                "{\"slot\":\"hat\",\"cosmeticId\":\"" + hatId + "\"}", ada).status);
+        assertEquals(200, send("PUT", "/v1/equipment",
+                "{\"slot\":\"ears\",\"cosmeticId\":\"" + earsId + "\"}", ada).status);
+        assertEquals(200, send("PUT", "/v1/equipment",
+                "{\"slot\":\"tail\",\"cosmeticId\":\"" + tailId + "\"}", ada).status);
+
+        // Report-threshold takedown on hat
+        assertEquals(201, send("POST", "/v1/cosmetics/" + hatId + "/reports",
+                "{\"reason\":\"spam\"}", bea).status);
+        assertEquals(201, send("POST", "/v1/cosmetics/" + hatId + "/reports",
+                "{\"reason\":\"spam\"}", cam).status);
+
+        // Author takedown on ears
+        assertEquals(200, send("POST", "/v1/cosmetics/" + earsId + "/takedown", "{}", ada).status);
+
+        Response beforeRestart = send("GET", "/v1/equipment/" + ADA, null, null);
+        assertEquals(200, beforeRestart.status);
+        assertTrue(beforeRestart.json.get("slots").get("hat").isNull());
+        assertTrue(beforeRestart.json.get("slots").get("ears").isNull());
+        assertEquals(tailId, beforeRestart.json.get("slots").get("tail").asText());
+
+        // Restart server against the same data directory to verify cold reload of statusById
+        server.stop();
+        server = GalleryServer.start(config(temp, 2, 24, 262144, 768), mojang, clock);
+
+        Response afterRestart = send("GET", "/v1/equipment/" + ADA, null, null);
+        assertEquals(200, afterRestart.status);
+        assertTrue(afterRestart.json.get("slots").get("hat").isNull());
+        assertTrue(afterRestart.json.get("slots").get("ears").isNull());
+        assertEquals(tailId, afterRestart.json.get("slots").get("tail").asText());
+    }
+
     private String signIn(String name, String rawUuid) throws Exception {
         Response challenge = send("POST", "/v1/session/challenges", null, null);
         assertEquals(201, challenge.status);
