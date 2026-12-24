@@ -85,14 +85,6 @@ public final class GalleryService {
             throw new ApiException(400, "validation_failed", "model is required.");
         }
         ModelValidator.Counts counts = validator.validate(body.get("model"));
-        if (store.countByAuthor(session.uuid(), true) >= config.limits().maxPublicPerPlayer()) {
-            throw new ApiException(409, "limit_reached",
-                    "This player already has " + config.limits().maxPublicPerPlayer() + " public cosmetics. Take one down first.");
-        }
-        if (store.countByAuthor(session.uuid(), false) >= config.limits().maxRecordsPerPlayer()) {
-            throw new ApiException(409, "limit_reached",
-                    "This player has reached the stored cosmetic limit. The gallery stays free; the cap is only there to bound disk use.");
-        }
         String id = UUID.randomUUID().toString().replace("-", "");
         String createdAt = now();
         StoredCosmetic cosmetic = new StoredCosmetic(
@@ -109,7 +101,19 @@ public final class GalleryService {
                 createdAt,
                 body.get("model")
         );
-        store.saveCosmetic(cosmetic);
+        GalleryStore.PublishResult result = store.saveCosmeticIfWithinLimits(
+                cosmetic,
+                config.limits().maxPublicPerPlayer(),
+                config.limits().maxRecordsPerPlayer()
+        );
+        if (result == GalleryStore.PublishResult.PUBLIC_LIMIT_REACHED) {
+            throw new ApiException(409, "limit_reached",
+                    "This player already has " + config.limits().maxPublicPerPlayer() + " public cosmetics. Take one down first.");
+        }
+        if (result == GalleryStore.PublishResult.TOTAL_LIMIT_REACHED) {
+            throw new ApiException(409, "limit_reached",
+                    "This player has reached the stored cosmetic limit. The gallery stays free; the cap is only there to bound disk use.");
+        }
         return summary(cosmetic);
     }
 
@@ -331,7 +335,6 @@ public final class GalleryService {
                 cosmetic.createdAt(),
                 cosmetic.model()
         );
-        store.saveCosmetic(hidden);
         store.stripModel(hidden);
         store.clearEquipped(cosmetic.id());
     }
