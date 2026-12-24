@@ -186,7 +186,6 @@ public final class JackOLanternMask {
             paint(consumer, heldView, heldNormals, FULL_BRIGHT, heldModel, heldFrame, 1);
             maskAlpha = 255;
             source.endBatch();
-            org.lwjgl.opengl.GL11.glFinish();
         } finally {
             com.mojang.blaze3d.systems.RenderSystem.outputColorTextureOverride = previousColor;
             com.mojang.blaze3d.systems.RenderSystem.outputDepthTextureOverride = previousDepth;
