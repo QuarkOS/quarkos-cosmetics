@@ -1,75 +1,202 @@
 package dev.quarkos.cosmetics.gallery.store;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.quarkos.cosmetics.gallery.Jsons;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
+import java.time.Clock;
 import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
- * File store keyed by cosmetic id, session token, and player UUID.
+ * File store keyed by cosmetic id, session token hash, and player UUID.
  * A later shared backend can replace this class without changing the HTTP API.
  */
 public final class GalleryStore {
+    private static final Set<PosixFilePermission> OWNER_DIR_PERMS = PosixFilePermissions.fromString("rwx------");
+    private static final Set<PosixFilePermission> OWNER_FILE_PERMS = PosixFilePermissions.fromString("rw-------");
+    private static final Pattern SHA256_HEX = Pattern.compile("[0-9a-f]{64}");
+
+    public record CreatedSession(String token, StoredSession session) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private record PersistedSession(String uuid, String name, String expiresAt) {
+    }
+
     private final Path root;
     private final Jsons json;
+    private final Clock clock;
     private final SecureRandom random = new SecureRandom();
     private final Object lock = new Object();
 
     public GalleryStore(Path root, Jsons json) throws IOException {
-        this.root = root;
-        this.json = json;
-        Files.createDirectories(root.resolve("cosmetics"));
-        Files.createDirectories(root.resolve("equipment"));
-        Files.createDirectories(root.resolve("sessions"));
-        Files.createDirectories(root.resolve("reports"));
+        this(root, json, Clock.systemUTC());
     }
 
-    public StoredSession createSession(String uuid, String name, Instant expiresAt) {
+    public GalleryStore(Path root, Jsons json, Clock clock) throws IOException {
+        this.root = root;
+        this.json = json;
+        this.clock = clock == null ? Clock.systemUTC() : clock;
+        Files.createDirectories(root.resolve("cosmetics"));
+        Files.createDirectories(root.resolve("equipment"));
+        createOwnerOnlyDirectory(root.resolve("sessions"));
+        Files.createDirectories(root.resolve("reports"));
+        sweepExpiredSessions(this.clock.instant());
+    }
+
+    public CreatedSession createSession(String uuid, String name, Instant expiresAt) {
         synchronized (lock) {
+            sweepExpiredSessionsUnlocked(clock.instant());
             byte[] bytes = new byte[32];
             random.nextBytes(bytes);
             String token = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-            StoredSession session = new StoredSession(token, uuid, name, expiresAt.toString());
-            write(root.resolve("sessions").resolve(token + ".json"), session);
-            return session;
+            String tokenHash = hashToken(token);
+            String expiresAtText = expiresAt.toString();
+            PersistedSession persisted = new PersistedSession(uuid, name, expiresAtText);
+            write(sessionPathByHash(tokenHash), persisted, true);
+            StoredSession session = new StoredSession(tokenHash, uuid, name, expiresAtText);
+            return new CreatedSession(token, session);
         }
     }
 
     public Optional<StoredSession> findSession(String token, Instant now) {
+        if (token == null || token.isBlank()) {
+            return Optional.empty();
+        }
+        String tokenHash = hashToken(token);
         synchronized (lock) {
-            Path path = root.resolve("sessions").resolve(token + ".json");
+            Path path = sessionPathByHash(tokenHash);
             if (!Files.isRegularFile(path)) {
                 return Optional.empty();
             }
-            StoredSession session = read(path, StoredSession.class);
-            if (session == null) {
+            PersistedSession persisted = read(path, PersistedSession.class);
+            if (persisted == null || persisted.expiresAt() == null) {
                 return Optional.empty();
             }
-            if (!Instant.parse(session.expiresAt()).isAfter(now)) {
+            Instant expiresAt;
+            try {
+                expiresAt = Instant.parse(persisted.expiresAt());
+            } catch (DateTimeParseException ex) {
+                return Optional.empty();
+            }
+            if (!expiresAt.isAfter(now)) {
                 delete(path);
                 return Optional.empty();
             }
-            return Optional.of(session);
+            return Optional.of(new StoredSession(tokenHash, persisted.uuid(), persisted.name(), persisted.expiresAt()));
         }
     }
 
     public void deleteSession(String token) {
+        if (token == null || token.isBlank()) {
+            return;
+        }
+        deleteSessionByHash(hashToken(token));
+    }
+
+    public void deleteSessionByHash(String tokenHash) {
+        if (tokenHash == null || !SHA256_HEX.matcher(tokenHash).matches()) {
+            return;
+        }
         synchronized (lock) {
-            delete(root.resolve("sessions").resolve(token + ".json"));
+            delete(sessionPathByHash(tokenHash));
+        }
+    }
+
+    public int sweepExpiredSessions(Instant now) {
+        synchronized (lock) {
+            return sweepExpiredSessionsUnlocked(now);
+        }
+    }
+
+    private int sweepExpiredSessionsUnlocked(Instant now) {
+        Path sessionsDir = root.resolve("sessions");
+        if (!Files.isDirectory(sessionsDir)) {
+            return 0;
+        }
+        int removed = 0;
+        try (Stream<Path> files = Files.list(sessionsDir)) {
+            for (Path path : files.filter(Files::isRegularFile)
+                    .filter(p -> p.getFileName().toString().endsWith(".json"))
+                    .toList()) {
+                PersistedSession persisted = read(path, PersistedSession.class);
+                if (persisted == null || persisted.expiresAt() == null) {
+                    continue;
+                }
+                Instant expiresAt;
+                try {
+                    expiresAt = Instant.parse(persisted.expiresAt());
+                } catch (DateTimeParseException ex) {
+                    continue;
+                }
+                if (!expiresAt.isAfter(now)) {
+                    delete(path);
+                    removed++;
+                }
+            }
+        } catch (IOException ex) {
+            throw new IllegalStateException("Could not sweep sessions.", ex);
+        }
+        return removed;
+    }
+
+    private Path sessionPathByHash(String tokenHash) {
+        return root.resolve("sessions").resolve(tokenHash + ".json");
+    }
+
+    static String hashToken(String token) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(token.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(hash);
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 is unavailable.", ex);
+        }
+    }
+
+    private static void createOwnerOnlyDirectory(Path dir) throws IOException {
+        Files.createDirectories(dir.getParent());
+        if (!Files.exists(dir)) {
+            try {
+                Files.createDirectory(dir, PosixFilePermissions.asFileAttribute(OWNER_DIR_PERMS));
+            } catch (UnsupportedOperationException ex) {
+                Files.createDirectories(dir);
+            } catch (FileAlreadyExistsException ignored) {
+                // Created concurrently; enforce permissions below.
+            }
+        }
+        setPosixPermissions(dir, OWNER_DIR_PERMS);
+    }
+
+    private static void setPosixPermissions(Path path, Set<PosixFilePermission> permissions) throws IOException {
+        try {
+            Files.setPosixFilePermissions(path, permissions);
+        } catch (UnsupportedOperationException ignored) {
+            // Non-POSIX filesystem (e.g. Windows).
         }
     }
 
@@ -243,16 +370,43 @@ public final class GalleryStore {
     }
 
     private void write(Path path, Object value) {
+        write(path, value, false);
+    }
+
+    private void write(Path path, Object value, boolean ownerOnly) {
+        Path tmp = null;
+        boolean moved = false;
         try {
-            Path tmp = path.resolveSibling(path.getFileName().toString() + ".tmp");
+            if (ownerOnly) {
+                try {
+                    tmp = Files.createTempFile(path.getParent(), path.getFileName().toString() + ".", ".tmp",
+                            PosixFilePermissions.asFileAttribute(OWNER_FILE_PERMS));
+                } catch (UnsupportedOperationException ex) {
+                    tmp = Files.createTempFile(path.getParent(), path.getFileName().toString() + ".", ".tmp");
+                }
+            } else {
+                tmp = path.resolveSibling(path.getFileName().toString() + ".tmp");
+            }
             Files.write(tmp, json.write(value));
+            if (ownerOnly) {
+                setPosixPermissions(tmp, OWNER_FILE_PERMS);
+            }
             try {
                 Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             } catch (IOException atomic) {
                 Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING);
             }
+            moved = true;
         } catch (IOException ex) {
             throw new IllegalStateException("Could not write " + path.getFileName(), ex);
+        } finally {
+            if (!moved && tmp != null) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignored) {
+                    // Best-effort cleanup of temp file.
+                }
+            }
         }
     }
 

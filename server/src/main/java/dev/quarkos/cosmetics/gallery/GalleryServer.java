@@ -42,7 +42,7 @@ public final class GalleryServer {
 
     public static GalleryServer start(GalleryConfig config, MojangSessions mojang, Clock clock) throws IOException {
         Jsons json = new Jsons(config.limits().maxUploadBytes());
-        GalleryStore store = new GalleryStore(config.dataDir(), json);
+        GalleryStore store = new GalleryStore(config.dataDir(), json, clock);
         GalleryServer server = new GalleryServer(config, store, mojang, clock);
         server.start();
         return server;

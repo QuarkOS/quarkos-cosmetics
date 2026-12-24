@@ -4,7 +4,7 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record StoredSession(
-        String token,
+        String tokenHash,
         String uuid,
         String name,
         String expiresAt
