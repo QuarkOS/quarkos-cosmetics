@@ -463,6 +463,11 @@ public final class WardrobeScreen extends Screen {
         ClientSettings settings = ClientSettings.get();
         String normalized = GalleryClient.normalizeBase(urlDraft);
         String next = normalized.isBlank() ? ClientSettings.DEFAULT_GALLERY : normalized;
+        if (!GalleryClient.isAllowedBaseUrl(next)) {
+            galleryNotice = "Remote gallery URLs must use https://.";
+            rebuild();
+            return;
+        }
         if (!next.equals(GalleryClient.normalizeBase(settings.galleryUrl))) {
             GalleryWork.dropSession();
         }
