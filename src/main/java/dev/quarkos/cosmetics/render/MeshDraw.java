@@ -13,6 +13,18 @@ import java.util.List;
 /** Draws a cosmetics-model-1 cube in a pose matrix captured before the stack is popped. */
 public final class MeshDraw {
     private static final SkinShell.Face[] SKIN_FACES = SkinShell.Face.values();
+    private static final ThreadLocal<SkinScratch> SKIN_SCRATCH = ThreadLocal.withInitial(SkinScratch::new);
+
+    private static final class SkinScratch {
+        final Vector3f[] normals = new Vector3f[SKIN_FACES.length];
+        final Vector3f position = new Vector3f();
+
+        SkinScratch() {
+            for (int i = 0; i < normals.length; i++) {
+                normals[i] = new Vector3f();
+            }
+        }
+    }
 
     private MeshDraw() {
     }
@@ -93,36 +105,41 @@ public final class MeshDraw {
     }
 
     static void skin(VertexConsumer consumer, PoseStack.Pose pose, int light, int overlay, int color,
-                     List<SkinShell.Voxel> voxels) {
-        Vector3f[] normals = new Vector3f[SKIN_FACES.length];
-        for (SkinShell.Face face : SKIN_FACES) {
-            normals[face.ordinal()] = pose.normal().transform(new Vector3f(face.x, face.y, face.z)).normalize();
+                     List<SkinShell.Quad> quads) {
+        if (quads.isEmpty()) {
+            return;
         }
-        Matrix4f view = pose.pose();
-        Vector3f position = new Vector3f();
-        for (SkinShell.Voxel voxel : voxels) {
-            float x0 = voxel.minX() / 16f;
-            float y0 = voxel.minY() / 16f;
-            float z0 = voxel.minZ() / 16f;
-            float x1 = voxel.maxX() / 16f;
-            float y1 = voxel.maxY() / 16f;
-            float z1 = voxel.maxZ() / 16f;
-            float u = (voxel.u() + 0.5f) / SkinShell.SKIN_SIZE;
-            float v = (voxel.v() + 0.5f) / SkinShell.SKIN_SIZE;
-            for (SkinShell.Face face : SKIN_FACES) {
-                if (!voxel.exposes(face)) {
-                    continue;
-                }
-                Vector3f normal = normals[face.ordinal()];
-                for (int i = 0; i < 4; i++) {
-                    int corner = face.corner(i);
-                    view.transformPosition((corner & 1) == 0 ? x0 : x1, (corner & 2) == 0 ? y0 : y1,
-                            (corner & 4) == 0 ? z0 : z1, position);
-                    consumer.addVertex(position.x, position.y, position.z, color, u, v, overlay, light,
-                            normal.x, normal.y, normal.z);
-                }
+        SkinScratch scratch = SKIN_SCRATCH.get();
+        Vector3f[] normals = scratch.normals;
+        Matrix3f normalMatrix = pose.normal();
+        for (SkinShell.Face face : SKIN_FACES) {
+            Vector3f normal = normals[face.ordinal()].set(face.x, face.y, face.z);
+            normalMatrix.transform(normal);
+            if (normal.lengthSquared() > 0f) {
+                normal.normalize();
             }
         }
+        Matrix4f view = pose.pose();
+        Vector3f position = scratch.position;
+        for (int i = 0, size = quads.size(); i < size; i++) {
+            SkinShell.Quad quad = quads.get(i);
+            SkinShell.Face face = quad.face();
+            Vector3f normal = normals[face.ordinal()];
+            emitSkinCorner(consumer, view, position, normal, color, overlay, light, quad, face.corner(0), quad.u0(), quad.v0());
+            emitSkinCorner(consumer, view, position, normal, color, overlay, light, quad, face.corner(1), quad.u1(), quad.v1());
+            emitSkinCorner(consumer, view, position, normal, color, overlay, light, quad, face.corner(2), quad.u2(), quad.v2());
+            emitSkinCorner(consumer, view, position, normal, color, overlay, light, quad, face.corner(3), quad.u3(), quad.v3());
+        }
+    }
+
+    private static void emitSkinCorner(VertexConsumer consumer, Matrix4f view, Vector3f position, Vector3f normal,
+                                       int color, int overlay, int light, SkinShell.Quad quad,
+                                       int corner, float u, float v) {
+        view.transformPosition((corner & 1) == 0 ? quad.minX() : quad.maxX(),
+                (corner & 2) == 0 ? quad.minY() : quad.maxY(),
+                (corner & 4) == 0 ? quad.minZ() : quad.maxZ(), position);
+        consumer.addVertex(position.x, position.y, position.z, color, u, v, overlay, light,
+                normal.x, normal.y, normal.z);
     }
 
     private static void vertex(VertexConsumer consumer, Matrix4f view, float x, float y, float z,

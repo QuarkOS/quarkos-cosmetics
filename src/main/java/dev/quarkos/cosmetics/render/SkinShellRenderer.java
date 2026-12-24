@@ -26,7 +26,7 @@ public final class SkinShellRenderer {
     private record Key(Identifier texture, boolean slim) {
     }
 
-    private record CachedShell(Object source, Map<SkinShell.Part, List<SkinShell.Voxel>> parts) {
+    private record CachedShell(Object source, Map<SkinShell.Part, List<SkinShell.Quad>> parts) {
     }
 
     private SkinShellRenderer() {
@@ -44,7 +44,7 @@ public final class SkinShellRenderer {
             model.renderToBuffer(pose, consumer, light, overlay, color);
             return;
         }
-        Map<SkinShell.Part, List<SkinShell.Voxel>> shell = cached(skin, slim);
+        Map<SkinShell.Part, List<SkinShell.Quad>> shell = cached(skin, slim);
         if (shell.isEmpty()) {
             model.renderToBuffer(pose, consumer, light, overlay, color);
             return;
@@ -100,7 +100,7 @@ public final class SkinShellRenderer {
         }
     }
 
-    private static Map<SkinShell.Part, List<SkinShell.Voxel>> cached(Identifier skin, boolean slim) {
+    private static Map<SkinShell.Part, List<SkinShell.Quad>> cached(Identifier skin, boolean slim) {
         var texture = Minecraft.getInstance().getTextureManager().getTexture(skin);
         Object source = texture instanceof DynamicTexture dynamic && dynamic.getPixels() != null
                 ? dynamic.getPixels() : texture;
@@ -115,7 +115,7 @@ public final class SkinShellRenderer {
             return cached.parts();
         }
         SkinImages.Pixels pixels = SkinImages.read(skin);
-        Map<SkinShell.Part, List<SkinShell.Voxel>> parts = pixels == null ? Map.of()
+        Map<SkinShell.Part, List<SkinShell.Quad>> parts = pixels == null ? Map.of()
                 : SkinShell.build(pixels.width(), pixels.height(), pixels.argb(), slim);
         if (parts.values().stream().allMatch(List::isEmpty)) {
             parts = Map.of();
