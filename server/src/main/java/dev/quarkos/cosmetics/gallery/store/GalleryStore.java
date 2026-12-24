@@ -73,9 +73,43 @@ public final class GalleryStore {
         }
     }
 
+    public enum SaveCosmeticResult {
+        SAVED,
+        PUBLIC_LIMIT_REACHED,
+        RECORDS_LIMIT_REACHED
+    }
+
     public void saveCosmetic(StoredCosmetic cosmetic) {
         synchronized (lock) {
             write(cosmeticPath(cosmetic.id()), cosmetic);
+        }
+    }
+
+    public SaveCosmeticResult saveCosmeticIfWithinLimits(
+            StoredCosmetic cosmetic,
+            int maxPublicPerPlayer,
+            int maxRecordsPerPlayer
+    ) {
+        synchronized (lock) {
+            int publicCount = 0;
+            int totalCount = 0;
+            String authorUuid = cosmetic.authorUuid();
+            for (StoredCosmetic existing : allCosmeticsUnlocked()) {
+                if (authorUuid.equals(existing.authorUuid())) {
+                    totalCount++;
+                    if ("public".equals(existing.status())) {
+                        publicCount++;
+                    }
+                }
+            }
+            if (publicCount >= maxPublicPerPlayer) {
+                return SaveCosmeticResult.PUBLIC_LIMIT_REACHED;
+            }
+            if (totalCount >= maxRecordsPerPlayer) {
+                return SaveCosmeticResult.RECORDS_LIMIT_REACHED;
+            }
+            write(cosmeticPath(cosmetic.id()), cosmetic);
+            return SaveCosmeticResult.SAVED;
         }
     }
 
