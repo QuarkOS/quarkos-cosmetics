@@ -123,10 +123,23 @@ class ClientSettingsTest {
 
     @Test
     void propertyThenEnvThenFile() {
-        assertEquals("http://example.test", ClientSettings.resolveGalleryUrl("http://example.test/v1", "http://env", "http://file", "http://client"));
-        assertEquals("http://env", ClientSettings.resolveGalleryUrl(" ", "http://env/", "http://file", ""));
-        assertEquals("http://file", ClientSettings.resolveGalleryUrl(null, null, "http://file", "http://client"));
+        assertEquals("https://example.test", ClientSettings.resolveGalleryUrl("https://example.test/v1", "https://env.example", "https://file.example", "https://client.example"));
+        assertEquals("https://env.example", ClientSettings.resolveGalleryUrl(" ", "https://env.example/", "https://file.example", ""));
+        assertEquals("http://127.0.0.1:39221", ClientSettings.resolveGalleryUrl(null, null, "http://127.0.0.1:39221/v1", "https://client.example"));
+        assertEquals("https://client.example", ClientSettings.resolveGalleryUrl(null, null, null, "https://client.example/"));
         assertEquals(ClientSettings.DEFAULT_GALLERY, ClientSettings.resolveGalleryUrl(null, null, null, null));
+    }
+
+    @Test
+    void rejectsNonLoopbackHttpAndInvalidGalleryUrls() {
+        assertEquals(ClientSettings.DEFAULT_GALLERY, ClientSettings.resolveGalleryUrl("http://remote-gallery.invalid:8080", null, null, null));
+        assertEquals(ClientSettings.DEFAULT_GALLERY, ClientSettings.resolveGalleryUrl(null, "ftp://example.test", null, null));
+        assertEquals(ClientSettings.DEFAULT_GALLERY, ClientSettings.resolveGalleryUrl(null, null, "http:///path", null));
+        assertEquals(ClientSettings.DEFAULT_GALLERY, ClientSettings.resolveGalleryUrl(null, null, null, "http://user:pass@127.0.0.1:39221"));
+        assertEquals(ClientSettings.DEFAULT_GALLERY, ClientSettings.resolveGalleryUrl("http://127.0.0.1@evil.test", null, null, null));
+        assertEquals("http://localhost:39221", ClientSettings.resolveGalleryUrl("http://localhost:39221/v1/", null, null, null));
+        assertEquals("HTTP://LOCALHOST:39221", ClientSettings.resolveGalleryUrl("HTTP://LOCALHOST:39221", null, null, null));
+        assertEquals("http://[::1]:39221", ClientSettings.resolveGalleryUrl("http://[::1]:39221/", null, null, null));
     }
 
     @Test

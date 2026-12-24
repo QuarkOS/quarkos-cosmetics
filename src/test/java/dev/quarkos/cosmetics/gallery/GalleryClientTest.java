@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class GalleryClientTest {
@@ -112,6 +113,120 @@ class GalleryClientTest {
     void baseUrlDropsATrailingVersionPrefix() {
         assertEquals("http://127.0.0.1:39221", GalleryClient.normalizeBase("http://127.0.0.1:39221/v1/"));
         assertEquals("http://127.0.0.1:39221", GalleryClient.normalizeBase("http://127.0.0.1:39221/"));
+    }
+
+    @Test
+    void allowedBaseUrlAcceptsHttpsAndLoopbackHttpOnly() {
+        assertTrue(GalleryClient.isAllowedBaseUrl("https://gallery.example.test"));
+        assertTrue(GalleryClient.isAllowedBaseUrl("HTTPS://Gallery.Example.Test:8443/v1/"));
+        assertTrue(GalleryClient.isAllowedBaseUrl("http://127.0.0.1:39221"));
+        assertTrue(GalleryClient.isAllowedBaseUrl("http://localhost:39221"));
+        assertTrue(GalleryClient.isAllowedBaseUrl("HTTP://LOCALHOST:39221"));
+        assertTrue(GalleryClient.isAllowedBaseUrl("http://[::1]:39221"));
+
+        assertFalse(GalleryClient.isAllowedBaseUrl(null));
+        assertFalse(GalleryClient.isAllowedBaseUrl(""));
+        assertFalse(GalleryClient.isAllowedBaseUrl("http://remote-gallery.invalid:8080"));
+        assertFalse(GalleryClient.isAllowedBaseUrl("http:///path"));
+        assertFalse(GalleryClient.isAllowedBaseUrl("ftp://localhost:39221"));
+        assertFalse(GalleryClient.isAllowedBaseUrl("http://user:pass@127.0.0.1:39221"));
+        assertFalse(GalleryClient.isAllowedBaseUrl("http://127.0.0.1@evil.test"));
+        assertFalse(GalleryClient.isAllowedBaseUrl("https://user@gallery.example.test"));
+        assertFalse(GalleryClient.isAllowedBaseUrl("https://gallery.example.test?foo=bar"));
+        assertFalse(GalleryClient.isAllowedBaseUrl("https://gallery.example.test#frag"));
+    }
+
+    @Test
+    void rejectsNonLoopbackHttpBeforeSendingRequests() {
+        AtomicInteger dispatched = new AtomicInteger();
+        java.net.http.HttpClient capturingClient = new java.net.http.HttpClient() {
+            @Override
+            public <T> java.net.http.HttpResponse<T> send(java.net.http.HttpRequest request, java.net.http.HttpResponse.BodyHandler<T> responseBodyHandler) {
+                dispatched.incrementAndGet();
+                throw new AssertionError("HttpClient.send should not have been invoked for " + request.uri());
+            }
+
+            @Override
+            public <T> java.util.concurrent.CompletableFuture<java.net.http.HttpResponse<T>> sendAsync(java.net.http.HttpRequest request, java.net.http.HttpResponse.BodyHandler<T> responseBodyHandler) {
+                dispatched.incrementAndGet();
+                throw new AssertionError("HttpClient.sendAsync should not have been invoked for " + request.uri());
+            }
+
+            @Override
+            public <T> java.util.concurrent.CompletableFuture<java.net.http.HttpResponse<T>> sendAsync(java.net.http.HttpRequest request, java.net.http.HttpResponse.BodyHandler<T> responseBodyHandler, java.net.http.HttpResponse.PushPromiseHandler<T> pushPromiseHandler) {
+                dispatched.incrementAndGet();
+                throw new AssertionError("HttpClient.sendAsync should not have been invoked for " + request.uri());
+            }
+
+            @Override
+            public java.util.Optional<java.net.CookieHandler> cookieHandler() {
+                return java.util.Optional.empty();
+            }
+
+            @Override
+            public java.util.Optional<java.time.Duration> connectTimeout() {
+                return java.util.Optional.empty();
+            }
+
+            @Override
+            public Redirect followRedirects() {
+                return Redirect.NEVER;
+            }
+
+            @Override
+            public java.util.Optional<java.net.ProxySelector> proxy() {
+                return java.util.Optional.empty();
+            }
+
+            @Override
+            public javax.net.ssl.SSLContext sslContext() {
+                return null;
+            }
+
+            @Override
+            public javax.net.ssl.SSLParameters sslParameters() {
+                return null;
+            }
+
+            @Override
+            public java.util.Optional<java.net.Authenticator> authenticator() {
+                return java.util.Optional.empty();
+            }
+
+            @Override
+            public Version version() {
+                return Version.HTTP_1_1;
+            }
+
+            @Override
+            public java.util.Optional<java.util.concurrent.Executor> executor() {
+                return java.util.Optional.empty();
+            }
+        };
+
+        GalleryClient client = new GalleryClient("http://remote-gallery.invalid:8080", capturingClient);
+
+        GalleryException equipEx = assertThrows(GalleryException.class,
+                () -> client.equip("inert-bearer-marker-0001", Slot.HAT, null));
+        assertEquals(400, equipEx.status);
+        assertEquals("insecure_gallery_url", equipEx.error);
+
+        GalleryException publishEx = assertThrows(GalleryException.class,
+                () -> client.publish("inert-bearer-marker-0001", "{}"));
+        assertEquals(400, publishEx.status);
+        assertEquals("insecure_gallery_url", publishEx.error);
+
+        GalleryException reportEx = assertThrows(GalleryException.class,
+                () -> client.report("inert-bearer-marker-0001", "cosmetic-1", "spam", "detail"));
+        assertEquals(400, reportEx.status);
+        assertEquals("insecure_gallery_url", reportEx.error);
+
+        GalleryException sessionEx = assertThrows(GalleryException.class,
+                () -> client.completeSession("Ada", "server-id-1"));
+        assertEquals(400, sessionEx.status);
+        assertEquals("insecure_gallery_url", sessionEx.error);
+
+        assertEquals(0, dispatched.get());
     }
 
     private GalleryClient client() throws IOException {

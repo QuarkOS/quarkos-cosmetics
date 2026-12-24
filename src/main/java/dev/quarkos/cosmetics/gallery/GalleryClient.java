@@ -71,6 +71,50 @@ public final class GalleryClient {
         return value;
     }
 
+    public static boolean isAllowedBaseUrl(String raw) {
+        String normalized = normalizeBase(raw);
+        if (normalized.isBlank()) {
+            return false;
+        }
+        URI uri;
+        try {
+            uri = URI.create(normalized);
+        } catch (IllegalArgumentException ex) {
+            return false;
+        }
+        if (uri.getRawUserInfo() != null || uri.getUserInfo() != null
+                || uri.getRawQuery() != null || uri.getRawFragment() != null) {
+            return false;
+        }
+        String scheme = uri.getScheme();
+        String host = uri.getHost();
+        if (scheme == null || host == null || host.isBlank()) {
+            return false;
+        }
+        String lowerScheme = scheme.toLowerCase(Locale.ROOT);
+        if ("https".equals(lowerScheme)) {
+            return true;
+        }
+        return "http".equals(lowerScheme) && isLoopbackHost(host);
+    }
+
+    public static String validateBaseUrl(String raw) throws GalleryException {
+        String normalized = normalizeBase(raw);
+        if (!isAllowedBaseUrl(normalized)) {
+            throw new GalleryException(400, "insecure_gallery_url",
+                    "Remote gallery URLs must use https:// (http:// is only allowed for localhost, 127.0.0.1, or [::1]).");
+        }
+        return normalized;
+    }
+
+    private static boolean isLoopbackHost(String host) {
+        String lower = host.toLowerCase(Locale.ROOT);
+        return "localhost".equals(lower)
+                || "127.0.0.1".equals(lower)
+                || "::1".equals(lower)
+                || "[::1]".equals(lower);
+    }
+
     public JsonNode info() throws GalleryException, IOException {
         return send("GET", "/v1/info", null, null).body;
     }
@@ -221,6 +265,7 @@ public final class GalleryClient {
     }
 
     private Response send(String method, String path, String token, String json) throws GalleryException, IOException {
+        validateBaseUrl(baseUrl);
         if (json != null && !json.isEmpty()) {
             rejectSecrets(json);
         }

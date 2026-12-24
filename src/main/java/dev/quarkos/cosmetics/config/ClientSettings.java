@@ -111,7 +111,7 @@ public final class ClientSettings {
 
     public void save(Path gameDir) {
         Properties properties = new Properties();
-        properties.setProperty("galleryUrl", GalleryClient.normalizeBase(galleryUrl));
+        properties.setProperty("galleryUrl", validatedOrDefault(galleryUrl));
         properties.setProperty("hideOthers", Boolean.toString(hideOthers));
         properties.setProperty("skinLayers", Boolean.toString(skinLayers));
         properties.setProperty("skinDistance", Integer.toString(skinDistance));
@@ -145,18 +145,23 @@ public final class ClientSettings {
 
     public static String resolveGalleryUrl(String property, String env, String configValue, String clientFile) {
         if (present(property)) {
-            return GalleryClient.normalizeBase(property);
+            return validatedOrDefault(property);
         }
         if (present(env)) {
-            return GalleryClient.normalizeBase(env);
+            return validatedOrDefault(env);
         }
         if (present(configValue)) {
-            return GalleryClient.normalizeBase(configValue);
+            return validatedOrDefault(configValue);
         }
         if (present(clientFile)) {
-            return GalleryClient.normalizeBase(clientFile);
+            return validatedOrDefault(clientFile);
         }
         return DEFAULT_GALLERY;
+    }
+
+    private static String validatedOrDefault(String raw) {
+        String normalized = GalleryClient.normalizeBase(raw);
+        return GalleryClient.isAllowedBaseUrl(normalized) ? normalized : DEFAULT_GALLERY;
     }
 
     public boolean shown(Slot slot, String id) {
