@@ -13,15 +13,17 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 public final class ModelLibrary {
+    public static final int MAX_GALLERY_MODELS = 256;
     private static final Logger LOGGER = LoggerFactory.getLogger("quarkos_cosmetics");
     private static final Map<String, Resolved> PACKED = new LinkedHashMap<>();
-    private static final Map<String, Resolved> GALLERY = new LinkedHashMap<>();
+    private static final Map<String, Resolved> GALLERY = new LinkedHashMap<>(16, 0.75f, true);
     private static final Set<Identifier> PACKED_STRIPS = new HashSet<>();
     private static boolean loaded;
     private static List<PackedCatalog.Result> catalog = List.of();
@@ -99,7 +101,7 @@ public final class ModelLibrary {
     }
 
     public static void remember(String id, String name, String description, Slot slot, CosmeticModel model) {
-        if (model.textures.isEmpty()) {
+        if (model == null || model.textures.isEmpty()) {
             return;
         }
         CosmeticModel.Texture texture = model.textures.get(0);
@@ -107,8 +109,56 @@ public final class ModelLibrary {
         register(location, texture.png());
         Resolved resolved = new Resolved(id, name, description, slot, model, location,
                 texture.width(), texture.height(), texture.png(), null);
+        List<Resolved> evicted = null;
         synchronized (GALLERY) {
             GALLERY.put(id, resolved);
+            if (GALLERY.size() > MAX_GALLERY_MODELS) {
+                evicted = new ArrayList<>();
+                Iterator<Map.Entry<String, Resolved>> iterator = GALLERY.entrySet().iterator();
+                while (GALLERY.size() > MAX_GALLERY_MODELS && iterator.hasNext()) {
+                    evicted.add(iterator.next().getValue());
+                    iterator.remove();
+                }
+            }
+        }
+        if (evicted != null) {
+            for (Resolved entry : evicted) {
+                if (entry.texture() != null && !entry.texture().equals(location)) {
+                    releaseTexture(entry.texture());
+                }
+            }
+        }
+    }
+
+    static int gallerySize() {
+        synchronized (GALLERY) {
+            return GALLERY.size();
+        }
+    }
+
+    static void clearGallery() {
+        List<Resolved> entries;
+        synchronized (GALLERY) {
+            entries = new ArrayList<>(GALLERY.values());
+            GALLERY.clear();
+        }
+        for (Resolved entry : entries) {
+            releaseTexture(entry.texture());
+        }
+    }
+
+    private static void releaseTexture(Identifier location) {
+        if (location == null) {
+            return;
+        }
+        Minecraft minecraft = Minecraft.getInstance();
+        if (minecraft == null) {
+            return;
+        }
+        if (minecraft.isSameThread()) {
+            minecraft.getTextureManager().release(location);
+        } else {
+            minecraft.execute(() -> minecraft.getTextureManager().release(location));
         }
     }
 
@@ -170,13 +220,17 @@ public final class ModelLibrary {
     }
 
     private static void uploadTexture(Identifier location, byte[] png) throws IOException {
+        Minecraft minecraft = Minecraft.getInstance();
+        if (minecraft == null) {
+            return;
+        }
         NativeImage image = NativeImage.read(new java.io.ByteArrayInputStream(png));
         //? if >=1.21.11 {
         DynamicTexture texture = new DynamicTexture(() -> location.toString(), image);
         //?} else {
         DynamicTexture texture = new DynamicTexture(image);
         //?}
-        Minecraft.getInstance().getTextureManager().register(location, texture);
+        minecraft.getTextureManager().register(location, texture);
     }
 
     public static List<Resolved> packed(Slot slot) {

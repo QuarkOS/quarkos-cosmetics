@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class GalleryClientTest {
@@ -112,6 +113,101 @@ class GalleryClientTest {
     void baseUrlDropsATrailingVersionPrefix() {
         assertEquals("http://127.0.0.1:39221", GalleryClient.normalizeBase("http://127.0.0.1:39221/v1/"));
         assertEquals("http://127.0.0.1:39221", GalleryClient.normalizeBase("http://127.0.0.1:39221/"));
+    }
+
+    @Test
+    void rejectsOversizedResponseWithContentLength() throws Exception {
+        gallery = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        gallery.createContext("/v1/info", exchange -> {
+            String payload = "{\"status\":\"ok\",\"pad\":\"" + "A".repeat(6 * 1024 * 1024) + "\"}";
+            byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(bytes);
+            } catch (IOException ignored) {
+                // Client is expected to close the connection early.
+            }
+        });
+        gallery.start();
+
+        GalleryClient client = new GalleryClient(galleryUrl());
+        GalleryException ex = assertThrows(GalleryException.class, client::info);
+        assertEquals("response_too_large", ex.error);
+    }
+
+    @Test
+    void rejectsOversizedChunkedResponseWithoutContentLength() throws Exception {
+        gallery = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        gallery.createContext("/v1/info", exchange -> {
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            // 0 selects chunked transfer encoding without a Content-Length header.
+            exchange.sendResponseHeaders(200, 0);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write("{\"status\":\"ok\",\"pad\":\"".getBytes(StandardCharsets.UTF_8));
+                byte[] block = "A".repeat(32 * 1024).getBytes(StandardCharsets.UTF_8);
+                int chunks = (GalleryClient.MAX_RESPONSE_BYTES / block.length) + 8;
+                for (int i = 0; i < chunks; i++) {
+                    out.write(block);
+                    out.flush();
+                }
+                out.write("\"}".getBytes(StandardCharsets.UTF_8));
+            } catch (IOException ignored) {
+                // Client is expected to abort and close the stream mid-transfer.
+            }
+        });
+        gallery.start();
+
+        GalleryClient client = new GalleryClient(galleryUrl());
+        GalleryException ex = assertThrows(GalleryException.class, client::info);
+        assertEquals("response_too_large", ex.error);
+    }
+
+    @Test
+    void rejectsDeeplyNestedJsonResponse() throws Exception {
+        gallery = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        gallery.createContext("/v1/info", exchange -> {
+            StringBuilder nested = new StringBuilder();
+            for (int i = 0; i < 200; i++) {
+                nested.append("{\"a\":");
+            }
+            nested.append("1");
+            for (int i = 0; i < 200; i++) {
+                nested.append("}");
+            }
+            write(exchange, 200, nested.toString());
+        });
+        gallery.start();
+
+        GalleryClient client = new GalleryClient(galleryUrl());
+        Exception ex = assertThrows(Exception.class, client::info);
+        assertTrue(ex instanceof GalleryException || ex instanceof IOException,
+                "Expected GalleryException or IOException, got " + ex.getClass().getName());
+    }
+
+    @Test
+    void equipmentMirrorEvictsLeastRecentlyUsedPlayers() {
+        EquipmentMirror.clear();
+        try {
+            String[] empty = new String[Slot.values().length];
+            for (int i = 0; i < EquipmentMirror.MAX_PLAYERS; i++) {
+                String id = "player-" + i;
+                EquipmentMirror.accept(id, new GalleryClient.Equipment(id, "Player" + i, empty));
+            }
+            assertEquals(EquipmentMirror.MAX_PLAYERS, EquipmentMirror.size());
+
+            // Refresh player-0 so player-1 becomes the least recently used entry.
+            EquipmentMirror.failed("player-0");
+            String overflow = "player-" + EquipmentMirror.MAX_PLAYERS;
+            EquipmentMirror.accept(overflow, new GalleryClient.Equipment(overflow, "Overflow", empty));
+
+            assertEquals(EquipmentMirror.MAX_PLAYERS, EquipmentMirror.size());
+            assertTrue(EquipmentMirror.contains("player-0"));
+            assertFalse(EquipmentMirror.contains("player-1"));
+            assertTrue(EquipmentMirror.contains(overflow));
+        } finally {
+            EquipmentMirror.clear();
+        }
     }
 
     private GalleryClient client() throws IOException {

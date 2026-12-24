@@ -35,6 +35,30 @@ class CosmeticModelTest {
                 """));
     }
 
+    @Test
+    void rejectsDeeplyNestedModelJson() {
+        StringBuilder nested = new StringBuilder();
+        for (int i = 0; i < 200; i++) {
+            nested.append("{\"a\":");
+        }
+        nested.append("1");
+        for (int i = 0; i < 200; i++) {
+            nested.append("}");
+        }
+        assertThrows(ModelException.class, () -> CosmeticModel.parse(nested.toString()));
+    }
+
+    @Test
+    void rejectsOversizedBase64BeforeDecoding() {
+        // Contains invalid base64 characters ('!') beyond the limit to verify length is checked before decoding.
+        String oversized = "A".repeat(CosmeticModel.MAX_BASE64_CHARS) + "!!!!";
+        String json = """
+                {"format":"cosmetics-model-1","textures":[{"name":"big","png":"data:image/png;base64,%s"}],"elements":[{"from":[0,0,0],"to":[1,1,1]}]}
+                """.formatted(oversized);
+        ModelException ex = assertThrows(ModelException.class, () -> CosmeticModel.parse(json));
+        assertTrue(ex.getMessage().contains("64 KiB"));
+    }
+
     private static String sample(byte[] png) {
         String b64 = Base64.getEncoder().encodeToString(png);
         return """
