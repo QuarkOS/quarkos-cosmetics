@@ -138,25 +138,36 @@ public final class GalleryService {
                 throw new ApiException(400, "validation_failed", "limit must be an integer from 1 to 50.");
             }
         }
-        List<Map<String, Object>> matches = new ArrayList<>();
-        for (StoredCosmetic cosmetic : store.allCosmetics()) {
+        List<Map<String, Object>> page = new ArrayList<>(limit);
+        int matched = 0;
+        boolean hasMore = false;
+        boolean filterSlot = slot != null && !slot.isBlank();
+        for (GalleryStore.CosmeticMetadata cosmetic : store.allCosmeticMetadata()) {
             if (!"public".equals(cosmetic.status())) {
                 continue;
             }
-            if (slot != null && !slot.isBlank() && !slot.equals(cosmetic.slot())) {
+            if (filterSlot && !slot.equals(cosmetic.slot())) {
                 continue;
             }
             if (!needle.isEmpty() && !cosmetic.name().toLowerCase(Locale.ROOT).contains(needle)
                     && !cosmetic.description().toLowerCase(Locale.ROOT).contains(needle)) {
                 continue;
             }
-            matches.add(summary(cosmetic));
+            if (matched < offset) {
+                matched++;
+                continue;
+            }
+            if (page.size() < limit) {
+                page.add(summary(cosmetic));
+                matched++;
+            } else {
+                hasMore = true;
+                break;
+            }
         }
-        int end = Math.min(matches.size(), offset + limit);
-        List<Map<String, Object>> page = offset >= matches.size() ? List.of() : matches.subList(offset, end);
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("items", page);
-        body.put("nextCursor", end < matches.size() ? Integer.toString(end) : null);
+        body.put("nextCursor", hasMore ? Integer.toString(offset + page.size()) : null);
         return body;
     }
 
@@ -353,6 +364,10 @@ public final class GalleryService {
     }
 
     private static Map<String, Object> summary(StoredCosmetic cosmetic) {
+        return summary(GalleryStore.CosmeticMetadata.from(cosmetic));
+    }
+
+    private static Map<String, Object> summary(GalleryStore.CosmeticMetadata cosmetic) {
         Map<String, Object> author = new LinkedHashMap<>();
         author.put("uuid", cosmetic.authorUuid());
         author.put("name", cosmetic.authorName());

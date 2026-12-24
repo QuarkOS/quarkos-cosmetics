@@ -1,5 +1,6 @@
 package dev.quarkos.cosmetics.gallery.store;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.quarkos.cosmetics.gallery.Jsons;
@@ -13,10 +14,13 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableSet;
 import java.util.Optional;
+import java.util.TreeSet;
 import java.util.stream.Stream;
 
 /**
@@ -24,10 +28,49 @@ import java.util.stream.Stream;
  * A later shared backend can replace this class without changing the HTTP API.
  */
 public final class GalleryStore {
+    private static final Comparator<CosmeticMetadata> METADATA_ORDER =
+            Comparator.comparing(CosmeticMetadata::createdAt).reversed().thenComparing(CosmeticMetadata::id);
+
     private final Path root;
     private final Jsons json;
     private final SecureRandom random = new SecureRandom();
     private final Object lock = new Object();
+    private final Map<String, CosmeticMetadata> metadataById = new HashMap<>();
+    private final NavigableSet<CosmeticMetadata> sortedMetadata = new TreeSet<>(METADATA_ORDER);
+    private final Map<String, Integer> publicCountByAuthor = new HashMap<>();
+    private final Map<String, Integer> totalCountByAuthor = new HashMap<>();
+    private List<CosmeticMetadata> sortedMetadataSnapshot;
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record CosmeticMetadata(
+            String id,
+            String name,
+            String description,
+            String slot,
+            String authorUuid,
+            String authorName,
+            int elements,
+            int triangles,
+            String status,
+            String takedownBy,
+            String createdAt
+    ) {
+        public static CosmeticMetadata from(StoredCosmetic cosmetic) {
+            return new CosmeticMetadata(
+                    cosmetic.id(),
+                    cosmetic.name(),
+                    cosmetic.description(),
+                    cosmetic.slot(),
+                    cosmetic.authorUuid(),
+                    cosmetic.authorName(),
+                    cosmetic.elements(),
+                    cosmetic.triangles(),
+                    cosmetic.status(),
+                    cosmetic.takedownBy(),
+                    cosmetic.createdAt()
+            );
+        }
+    }
 
     public GalleryStore(Path root, Jsons json) throws IOException {
         this.root = root;
@@ -36,6 +79,7 @@ public final class GalleryStore {
         Files.createDirectories(root.resolve("equipment"));
         Files.createDirectories(root.resolve("sessions"));
         Files.createDirectories(root.resolve("reports"));
+        loadCosmeticIndex();
     }
 
     public StoredSession createSession(String uuid, String name, Instant expiresAt) {
@@ -76,6 +120,7 @@ public final class GalleryStore {
     public void saveCosmetic(StoredCosmetic cosmetic) {
         synchronized (lock) {
             write(cosmeticPath(cosmetic.id()), cosmetic);
+            indexCosmeticUnlocked(CosmeticMetadata.from(cosmetic));
         }
     }
 
@@ -107,15 +152,22 @@ public final class GalleryStore {
         }
     }
 
+    public List<CosmeticMetadata> allCosmeticMetadata() {
+        synchronized (lock) {
+            if (sortedMetadataSnapshot == null) {
+                sortedMetadataSnapshot = List.copyOf(sortedMetadata);
+            }
+            return sortedMetadataSnapshot;
+        }
+    }
+
     public int countByAuthor(String uuid, boolean publicOnly) {
         synchronized (lock) {
-            int count = 0;
-            for (StoredCosmetic cosmetic : allCosmeticsUnlocked()) {
-                if (uuid.equals(cosmetic.authorUuid()) && (!publicOnly || "public".equals(cosmetic.status()))) {
-                    count++;
-                }
+            if (uuid == null) {
+                return 0;
             }
-            return count;
+            Map<String, Integer> counts = publicOnly ? publicCountByAuthor : totalCountByAuthor;
+            return counts.getOrDefault(uuid, 0);
         }
     }
 
@@ -200,22 +252,52 @@ public final class GalleryStore {
                     empty
             );
             write(cosmeticPath(cosmetic.id()), stripped);
+            indexCosmeticUnlocked(CosmeticMetadata.from(stripped));
         }
     }
 
-    private List<StoredCosmetic> allCosmeticsUnlocked() {
-        List<StoredCosmetic> found = new ArrayList<>();
-        try (Stream<Path> files = Files.list(root.resolve("cosmetics"))) {
-            files.filter(path -> path.getFileName().toString().endsWith(".json")).forEach(path -> {
-                StoredCosmetic cosmetic = read(path, StoredCosmetic.class);
-                if (cosmetic != null) {
-                    found.add(cosmetic);
-                }
-            });
-        } catch (IOException ex) {
-            throw new IllegalStateException("Could not list cosmetics.", ex);
+    private void loadCosmeticIndex() throws IOException {
+        synchronized (lock) {
+            try (Stream<Path> files = Files.list(root.resolve("cosmetics"))) {
+                files.filter(path -> path.getFileName().toString().endsWith(".json")).forEach(path -> {
+                    CosmeticMetadata meta = read(path, CosmeticMetadata.class);
+                    if (meta != null && meta.id() != null && meta.createdAt() != null) {
+                        indexCosmeticUnlocked(meta);
+                    }
+                });
+            }
         }
-        return found;
+    }
+
+    private void indexCosmeticUnlocked(CosmeticMetadata next) {
+        CosmeticMetadata previous = metadataById.put(next.id(), next);
+        if (previous != null) {
+            sortedMetadata.remove(previous);
+            adjustAuthorCountsUnlocked(previous, -1);
+        }
+        sortedMetadata.add(next);
+        adjustAuthorCountsUnlocked(next, 1);
+        sortedMetadataSnapshot = null;
+    }
+
+    private void adjustAuthorCountsUnlocked(CosmeticMetadata meta, int delta) {
+        String author = meta.authorUuid();
+        if (author == null) {
+            return;
+        }
+        adjustCount(totalCountByAuthor, author, delta);
+        if ("public".equals(meta.status())) {
+            adjustCount(publicCountByAuthor, author, delta);
+        }
+    }
+
+    private static void adjustCount(Map<String, Integer> counts, String author, int delta) {
+        int updated = counts.getOrDefault(author, 0) + delta;
+        if (updated <= 0) {
+            counts.remove(author);
+        } else {
+            counts.put(author, updated);
+        }
     }
 
     private List<StoredReport> readReports(String cosmeticId) {
