@@ -8,6 +8,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayInputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -24,7 +25,9 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Stream;
+import java.util.zip.GZIPInputStream;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -276,6 +279,124 @@ class GalleryServerTest {
         assertTrue(wearing.json.path("slots").path("back").isNull());
     }
 
+    @Test
+    void compressesCosmeticResponsesWithGzipWhenAccepted() throws Exception {
+        String ada = signIn("Ada", ADA);
+        Response created = send("POST", "/v1/cosmetics", multiCubeModelBody("Detailed hat", "hat", 16), ada);
+        assertEquals(201, created.status);
+        String id = created.json.get("id").asText();
+
+        HttpResponse<byte[]> plain = sendRaw("GET", "/v1/cosmetics/" + id, null, null, Map.of());
+        assertEquals(200, plain.statusCode());
+        assertTrue(plain.headers().firstValue("Content-Encoding").isEmpty());
+        String etag = plain.headers().firstValue("ETag").orElse("");
+        assertTrue(etag.matches("\"[0-9a-f]{64}\""), "Expected strong SHA-256 ETag, got: " + etag);
+        assertEquals("public, max-age=0, must-revalidate", plain.headers().firstValue("Cache-Control").orElse(""));
+        assertEquals("Accept-Encoding", plain.headers().firstValue("Vary").orElse(""));
+
+        HttpResponse<byte[]> gzipped = sendRaw("GET", "/v1/cosmetics/" + id, null, null,
+                Map.of("Accept-Encoding", "gzip"));
+        assertEquals(200, gzipped.statusCode());
+        assertEquals("gzip", gzipped.headers().firstValue("Content-Encoding").orElse(""));
+        assertEquals(etag, gzipped.headers().firstValue("ETag").orElse(""));
+        assertEquals("public, max-age=0, must-revalidate", gzipped.headers().firstValue("Cache-Control").orElse(""));
+        assertEquals("Accept-Encoding", gzipped.headers().firstValue("Vary").orElse(""));
+        assertTrue(gzipped.body().length < plain.body().length,
+                "Expected gzip bytes (" + gzipped.body().length + ") < plain bytes (" + plain.body().length + ")");
+
+        byte[] decompressed;
+        try (GZIPInputStream gis = new GZIPInputStream(new ByteArrayInputStream(gzipped.body()))) {
+            decompressed = gis.readAllBytes();
+        }
+        assertArrayEquals(plain.body(), decompressed);
+    }
+
+    @Test
+    void revalidatesCosmeticWithEtagAndReturns404AfterTakedown() throws Exception {
+        String ada = signIn("Ada", ADA);
+        String bea = signIn("Bea", BEA);
+        String cam = signIn("Cam", CAM);
+
+        Response created = send("POST", "/v1/cosmetics", multiCubeModelBody("Crown", "hat", 16), ada);
+        assertEquals(201, created.status);
+        String id = created.json.get("id").asText();
+
+        HttpResponse<byte[]> initial = sendRaw("GET", "/v1/cosmetics/" + id, null, null, Map.of());
+        assertEquals(200, initial.statusCode());
+        String etag = initial.headers().firstValue("ETag").orElseThrow();
+
+        for (String headerValue : new String[]{
+                etag,
+                "W/" + etag,
+                "\"other-tag\", " + etag + ", \"another-tag\"",
+                "*"
+        }) {
+            HttpResponse<byte[]> cond = sendRaw("GET", "/v1/cosmetics/" + id, null, null,
+                    Map.of("If-None-Match", headerValue));
+            assertEquals(304, cond.statusCode(), "Expected 304 for If-None-Match: " + headerValue);
+            assertEquals(0, cond.body().length, "Expected empty body on 304");
+            assertEquals(etag, cond.headers().firstValue("ETag").orElse(""));
+            assertEquals("public, max-age=0, must-revalidate", cond.headers().firstValue("Cache-Control").orElse(""));
+            assertEquals("Accept-Encoding", cond.headers().firstValue("Vary").orElse(""));
+        }
+
+        HttpResponse<byte[]> mismatch = sendRaw("GET", "/v1/cosmetics/" + id, null, null,
+                Map.of("If-None-Match", "\"0000000000000000000000000000000000000000000000000000000000000000\""));
+        assertEquals(200, mismatch.statusCode());
+        assertArrayEquals(initial.body(), mismatch.body());
+
+        // Author takedown must immediately evict cache and return 404 even with matching If-None-Match
+        assertEquals(200, send("POST", "/v1/cosmetics/" + id + "/takedown", "{}", ada).status);
+
+        HttpResponse<byte[]> afterTakedown = sendRaw("GET", "/v1/cosmetics/" + id, null, null,
+                Map.of("If-None-Match", etag));
+        assertEquals(404, afterTakedown.statusCode());
+        assertEquals("no-store", afterTakedown.headers().firstValue("Cache-Control").orElse(""));
+
+        HttpResponse<byte[]> afterTakedownWildcard = sendRaw("GET", "/v1/cosmetics/" + id, null, null,
+                Map.of("If-None-Match", "*"));
+        assertEquals(404, afterTakedownWildcard.statusCode());
+        assertEquals("no-store", afterTakedownWildcard.headers().firstValue("Cache-Control").orElse(""));
+
+        // Report-threshold takedown must also immediately evict cache
+        Response second = send("POST", "/v1/cosmetics", modelBody("Reported hat", "hat"), ada);
+        assertEquals(201, second.status);
+        String reportedId = second.json.get("id").asText();
+        String reportedEtag = sendRaw("GET", "/v1/cosmetics/" + reportedId, null, null, Map.of())
+                .headers().firstValue("ETag").orElseThrow();
+        assertEquals(201, send("POST", "/v1/cosmetics/" + reportedId + "/reports", "{\"reason\":\"spam\"}", bea).status);
+        assertEquals(201, send("POST", "/v1/cosmetics/" + reportedId + "/reports", "{\"reason\":\"spam\"}", cam).status);
+
+        HttpResponse<byte[]> afterReportTakedown = sendRaw("GET", "/v1/cosmetics/" + reportedId, null, null,
+                Map.of("If-None-Match", reportedEtag));
+        assertEquals(404, afterReportTakedown.statusCode());
+        assertEquals("no-store", afterReportTakedown.headers().firstValue("Cache-Control").orElse(""));
+    }
+
+    @Test
+    void keepsNoStoreOnPrivateAndErrorRoutes() throws Exception {
+        HttpResponse<byte[]> challenge = sendRaw("POST", "/v1/session/challenges", null, null, Map.of());
+        assertEquals(201, challenge.statusCode());
+        assertEquals("no-store", challenge.headers().firstValue("Cache-Control").orElse(""));
+
+        String ada = signIn("Ada", ADA);
+        HttpResponse<byte[]> session = sendRaw("GET", "/v1/session", null, ada, Map.of());
+        assertEquals(200, session.statusCode());
+        assertEquals("no-store", session.headers().firstValue("Cache-Control").orElse(""));
+
+        HttpResponse<byte[]> equipment = sendRaw("GET", "/v1/equipment", null, ada, Map.of());
+        assertEquals(200, equipment.statusCode());
+        assertEquals("no-store", equipment.headers().firstValue("Cache-Control").orElse(""));
+
+        HttpResponse<byte[]> publicEquipment = sendRaw("GET", "/v1/equipment/" + ADA, null, null, Map.of());
+        assertEquals(200, publicEquipment.statusCode());
+        assertEquals("no-store", publicEquipment.headers().firstValue("Cache-Control").orElse(""));
+
+        HttpResponse<byte[]> missing = sendRaw("GET", "/v1/cosmetics/00000000000000000000000000000000", null, null, Map.of());
+        assertEquals(404, missing.statusCode());
+        assertEquals("no-store", missing.headers().firstValue("Cache-Control").orElse(""));
+    }
+
     private String signIn(String name, String rawUuid) throws Exception {
         Response challenge = send("POST", "/v1/session/challenges", null, null);
         assertEquals(201, challenge.status);
@@ -315,6 +436,50 @@ class GalleryServerTest {
             }
         }
         return new Response(response.statusCode(), raw, json);
+    }
+
+    private HttpResponse<byte[]> sendRaw(String method, String path, String body, String token, Map<String, String> headers) throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + server.port() + path));
+        if (token != null) {
+            builder.header("Authorization", "Bearer " + token);
+        }
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            builder.header(entry.getKey(), entry.getValue());
+        }
+        if (body != null) {
+            builder.header("Content-Type", "application/json");
+            builder.method(method, HttpRequest.BodyPublishers.ofString(body));
+        } else if ("POST".equals(method) || "PUT".equals(method) || "DELETE".equals(method)) {
+            builder.method(method, HttpRequest.BodyPublishers.noBody());
+        } else {
+            builder.GET();
+        }
+        return http.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
+    }
+
+    private static String multiCubeModelBody(String name, String slot, int cubes) {
+        StringBuilder elements = new StringBuilder("[");
+        for (int i = 0; i < cubes; i++) {
+            if (i > 0) {
+                elements.append(",");
+            }
+            int x = (i % 4) * 2;
+            int y = (i / 4) * 2;
+            elements.append("{\"name\":\"cube_").append(i)
+                    .append("\",\"from\":[").append(x).append(",").append(y).append(",0],")
+                    .append("\"to\":[").append(x + 2).append(",").append(y + 2).append(",2],")
+                    .append("\"faces\":{")
+                    .append("\"north\":{\"uv\":[0,0,16,16]},")
+                    .append("\"south\":{\"uv\":[0,0,16,16]},")
+                    .append("\"east\":{\"uv\":[0,0,16,16]},")
+                    .append("\"west\":{\"uv\":[0,0,16,16]},")
+                    .append("\"up\":{\"uv\":[0,0,16,16]},")
+                    .append("\"down\":{\"uv\":[0,0,16,16]}")
+                    .append("}}");
+        }
+        elements.append("]");
+        return "{\"name\":\"" + name + "\",\"description\":\"handmade multi-cube\",\"slot\":\"" + slot + "\",\"model\":{"
+                + "\"format\":\"cosmetics-model-1\",\"elements\":" + elements + "}}";
     }
 
     private static String modelBody(String name, String slot) {
