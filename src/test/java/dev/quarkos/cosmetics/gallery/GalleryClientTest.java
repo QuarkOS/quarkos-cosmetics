@@ -21,10 +21,12 @@ import java.util.Base64;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class GalleryClientTest {
@@ -35,6 +37,8 @@ class GalleryClientTest {
     private final Map<String, Stored> cosmetics = new ConcurrentHashMap<>();
     private final Map<String, String[]> equipment = new ConcurrentHashMap<>();
     private final AtomicInteger secrets = new AtomicInteger();
+    private final AtomicInteger mojangRequests = new AtomicInteger();
+    private final AtomicReference<String> forcedChallengeServerId = new AtomicReference<>();
 
     @AfterEach
     void stop() {
@@ -114,6 +118,71 @@ class GalleryClientTest {
         assertEquals("http://127.0.0.1:39221", GalleryClient.normalizeBase("http://127.0.0.1:39221/"));
     }
 
+    @Test
+    void signInRejectsForeignMinecraftSha1ServerIdsWithoutCallingMojang() throws Exception {
+        start();
+        GalleryClient client = client();
+        java.util.UUID profileId = java.util.UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+        String[] invalidServerIds = {
+                "-7c9d5b0044c1308c9a0db7720c3b5c4d2e1b8f0a",
+                "7c9d5b0044c1308c9a0db7720c3b5c4d2e1b8f0a",
+                "0123456789abcdef0123456789abcdef",
+                "qc-0123456789ABCDEF0123456789abcdef",
+                "qc-short"
+        };
+        for (String foreignServerId : invalidServerIds) {
+            forcedChallengeServerId.set(foreignServerId);
+            GalleryException ex = assertThrows(GalleryException.class,
+                    () -> client.signIn("TestPlayer", "inert-test-access-token", profileId),
+                    "Expected rejection for serverId: " + foreignServerId);
+            assertEquals(502, ex.status);
+            assertEquals("validation_failed", ex.error);
+        }
+        assertEquals(0, mojangRequests.get());
+
+        forcedChallengeServerId.set(null);
+        GalleryClient.Session valid = client.signIn("Ada", "inert-test-access-token", profileId);
+        assertEquals("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", valid.uuid());
+        assertEquals(1, mojangRequests.get());
+    }
+
+    @Test
+    void joinMojangRejectsInvalidOrNullServerIdWithoutCallingMojang() throws Exception {
+        start();
+        GalleryClient client = client();
+        java.util.UUID profileId = java.util.UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+        String mojangUrl = "http://127.0.0.1:" + mojang.getAddress().getPort() + "/session/minecraft/join";
+
+        GalleryException nullChallenge = assertThrows(GalleryException.class,
+                () -> client.joinMojang(null, "inert-test-access-token", profileId));
+        assertEquals(502, nullChallenge.status);
+        assertEquals("validation_failed", nullChallenge.error);
+
+        String[] invalidServerIds = {
+                null,
+                "",
+                "-7c9d5b0044c1308c9a0db7720c3b5c4d2e1b8f0a",
+                "7c9d5b0044c1308c9a0db7720c3b5c4d2e1b8f0a",
+                "0123456789abcdef0123456789abcdef",
+                "qc-0123456789abcdef0123456789abcde",
+                "qc-0123456789abcdef0123456789abcdef0"
+        };
+        for (String invalid : invalidServerIds) {
+            GalleryClient.Challenge challenge = new GalleryClient.Challenge(invalid, "2026-10-27T00:00:00Z", mojangUrl);
+            GalleryException ex = assertThrows(GalleryException.class,
+                    () -> client.joinMojang(challenge, "inert-test-access-token", profileId),
+                    "Expected joinMojang rejection for serverId: " + invalid);
+            assertEquals(502, ex.status);
+            assertEquals("validation_failed", ex.error);
+        }
+        assertEquals(0, mojangRequests.get());
+
+        GalleryClient.Challenge validChallenge = new GalleryClient.Challenge(
+                "qc-0123456789abcdef0123456789abcdef", "2026-10-27T00:00:00Z", mojangUrl);
+        client.joinMojang(validChallenge, "inert-test-access-token", profileId);
+        assertEquals(1, mojangRequests.get());
+    }
+
     private GalleryClient client() throws IOException {
         String base = galleryUrl();
         return new GalleryClient(base, java.net.http.HttpClient.newHttpClient(),
@@ -123,6 +192,7 @@ class GalleryClientTest {
     private void start() throws IOException {
         mojang = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         mojang.createContext("/session/minecraft/join", exchange -> {
+            mojangRequests.incrementAndGet();
             String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             JsonNode node = json.readTree(body);
             joins.put(node.get("serverId").asText(), node.get("selectedProfile").asText());
@@ -150,7 +220,8 @@ class GalleryClientTest {
 
     private void route(com.sun.net.httpserver.HttpExchange exchange, String path, String body) throws IOException {
         if ("/v1/session/challenges".equals(path)) {
-            String id = String.format("%032x", System.nanoTime() & 0xffffffffffffL);
+            String forced = forcedChallengeServerId.get();
+            String id = forced != null ? forced : "qc-" + String.format("%032x", System.nanoTime() & 0xffffffffffffL);
             joins.put("challenge:" + id, "open");
             write(exchange, 201, json.writeValueAsString(Map.of(
                     "serverId", id,

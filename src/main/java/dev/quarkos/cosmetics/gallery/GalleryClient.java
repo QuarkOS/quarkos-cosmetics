@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 /**
  * Talks only to this mod's gallery. The Minecraft access token is posted to
@@ -30,6 +31,9 @@ public final class GalleryClient {
 
     /** The only place the access token is ever posted. */
     public static final URI MOJANG_JOIN = URI.create("https://sessionserver.mojang.com/session/minecraft/join");
+
+    /** Domain-separated gallery challenge format (35 chars, disjoint from Minecraft SHA-1 hashes). */
+    public static final Pattern SERVER_ID = Pattern.compile("^qc-[0-9a-f]{32}$");
 
     private final String baseUrl;
     private final HttpClient http;
@@ -79,7 +83,7 @@ public final class GalleryClient {
         Response response = send("POST", "/v1/session/challenges", null, "");
         JsonNode body = response.body;
         return new Challenge(
-                required(body, "serverId"),
+                requireValidServerId(required(body, "serverId")),
                 required(body, "expiresAt"),
                 required(body, "mojangJoinUrl"));
     }
@@ -92,10 +96,11 @@ public final class GalleryClient {
         if (accessToken == null || accessToken.isBlank()) {
             throw new GalleryException(401, "unauthorized", "Sign-in needs a Minecraft session.");
         }
+        String serverId = requireValidServerId(challenge == null ? null : challenge.serverId());
         ObjectNode body = JSON.createObjectNode();
         body.put("accessToken", accessToken);
         body.put("selectedProfile", profileId.toString().replace("-", "").toLowerCase(Locale.ROOT));
-        body.put("serverId", challenge.serverId());
+        body.put("serverId", serverId);
         HttpRequest request = HttpRequest.newBuilder(mojangJoin)
                 .timeout(Duration.ofSeconds(10))
                 .header("Content-Type", "application/json")
@@ -278,6 +283,13 @@ public final class GalleryClient {
         if (json.contains("\"accessToken\"") || json.contains("\"access_token\"") || json.contains("\"password\"")) {
             throw new GalleryException(400, "access_token_rejected", "Refusing to send an access token to the gallery.");
         }
+    }
+
+    private static String requireValidServerId(String serverId) throws GalleryException {
+        if (serverId == null || !SERVER_ID.matcher(serverId).matches()) {
+            throw new GalleryException(502, "validation_failed", "The gallery returned an invalid serverId.");
+        }
+        return serverId;
     }
 
     private static String required(JsonNode node, String field) throws GalleryException {

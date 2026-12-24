@@ -5,7 +5,7 @@ import java.util.regex.Pattern;
 
 public final class Ids {
     public static final Pattern USERNAME = Pattern.compile("[A-Za-z0-9_]{3,16}");
-    public static final Pattern SERVER_ID = Pattern.compile("[0-9a-f]{32}");
+    public static final Pattern SERVER_ID = Pattern.compile("^qc-[0-9a-f]{32}$");
     public static final Pattern COSMETIC_ID = Pattern.compile("[0-9a-f]{32}");
 
     private Ids() {

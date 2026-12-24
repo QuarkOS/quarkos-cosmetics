@@ -100,13 +100,13 @@ The gallery session is not a Minecraft access token. The access token stays in t
 
 ```json
 {
-  "serverId": "0f6c1b2a9d4e7c8b1a2f3d4e5c6b7a89",
+  "serverId": "qc-0f6c1b2a9d4e7c8b1a2f3d4e5c6b7a89",
   "expiresAt": "2026-10-26T12:01:30.000Z",
   "mojangJoinUrl": "https://sessionserver.mojang.com/session/minecraft/join"
 }
 ```
 
-The `serverId` is 32 lowercase hex characters, valid for 90 seconds, and good for one successful sign-in. A value this process did not issue is rejected, including a serverId minted for a different service.
+The `serverId` is `qc-` followed by 32 lowercase hex characters (35 characters total), valid for 90 seconds, and good for one successful sign-in. A value this process did not issue is rejected, including a serverId minted for a different service.
 
 2. The already-logged-in client posts that `serverId` to Mojang. This gallery never sees the body.
 
@@ -126,13 +126,13 @@ Mojang returns 204 on success.
 3. `POST /v1/session` with only the username and that serverId.
 
 ```json
-{ "username": "Ada", "serverId": "0f6c1b2a9d4e7c8b1a2f3d4e5c6b7a89" }
+{ "username": "Ada", "serverId": "qc-0f6c1b2a9d4e7c8b1a2f3d4e5c6b7a89" }
 ```
 
 This service calls
 
 ```text
-GET https://sessionserver.mojang.com/session/minecraft/hasJoined?username=Ada&serverId=0f6c1b2a9d4e7c8b1a2f3d4e5c6b7a89
+GET https://sessionserver.mojang.com/session/minecraft/hasJoined?username=Ada&serverId=qc-0f6c1b2a9d4e7c8b1a2f3d4e5c6b7a89
 ```
 
 and trusts `id` in the JSON response. Texture properties on that payload are ignored. A missing join can be retried until the challenge expires. After a successful check the serverId cannot be used again.
