@@ -349,7 +349,7 @@ public final class GalleryService {
     }
 
     private boolean stillPublic(String id) {
-        return store.findCosmetic(id).map(cosmetic -> "public".equals(cosmetic.status())).orElse(false);
+        return store.isCosmeticPublic(id);
     }
 
     private static Map<String, Object> summary(StoredCosmetic cosmetic) {
