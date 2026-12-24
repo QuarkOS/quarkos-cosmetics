@@ -35,11 +35,15 @@ public final class GalleryClient {
     private final HttpClient http;
     private final URI mojangJoin;
 
-    public GalleryClient(String baseUrl) {
-        this(baseUrl, HttpClient.newBuilder()
+    private static final class SharedHttp {
+        private static final HttpClient INSTANCE = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(5))
                 .followRedirects(HttpClient.Redirect.NEVER)
-                .build());
+                .build();
+    }
+
+    public GalleryClient(String baseUrl) {
+        this(baseUrl, SharedHttp.INSTANCE);
     }
 
     public GalleryClient(String baseUrl, HttpClient http) {
@@ -55,6 +59,10 @@ public final class GalleryClient {
 
     public String baseUrl() {
         return baseUrl;
+    }
+
+    HttpClient httpClient() {
+        return http;
     }
 
     public static String normalizeBase(String raw) {

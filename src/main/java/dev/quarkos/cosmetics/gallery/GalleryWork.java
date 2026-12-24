@@ -32,6 +32,8 @@ public final class GalleryWork {
         return thread;
     });
 
+    private static final Object CLIENT_LOCK = new Object();
+    private static volatile GalleryClient cachedClient;
     private static volatile String bearer;
     private static volatile String status = "Gallery idle.";
     private static volatile List<GalleryClient.Listed> browse = List.of();
@@ -139,7 +141,7 @@ public final class GalleryWork {
                 return;
             }
             try {
-                GalleryClient.Detail detail = new GalleryClient(url).cosmetic(id);
+                GalleryClient.Detail detail = client(url).cosmetic(id);
                 onClient(() -> {
                     if (url.equals(ClientSettings.get().galleryUrl) && ModelLibrary.resolve(id) == null) {
                         remember(detail);
@@ -366,7 +368,24 @@ public final class GalleryWork {
     }
 
     private static GalleryClient client() {
-        return new GalleryClient(ClientSettings.get().galleryUrl);
+        return client(ClientSettings.get().galleryUrl);
+    }
+
+    static GalleryClient client(String rawUrl) {
+        String normalized = GalleryClient.normalizeBase(rawUrl);
+        GalleryClient current = cachedClient;
+        if (current != null && current.baseUrl().equals(normalized)) {
+            return current;
+        }
+        synchronized (CLIENT_LOCK) {
+            current = cachedClient;
+            if (current != null && current.baseUrl().equals(normalized)) {
+                return current;
+            }
+            GalleryClient next = new GalleryClient(normalized);
+            cachedClient = next;
+            return next;
+        }
     }
 
     private static void save() {

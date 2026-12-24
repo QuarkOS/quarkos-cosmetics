@@ -16,15 +16,22 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Base64;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class GalleryClientTest {
@@ -112,6 +119,54 @@ class GalleryClientTest {
     void baseUrlDropsATrailingVersionPrefix() {
         assertEquals("http://127.0.0.1:39221", GalleryClient.normalizeBase("http://127.0.0.1:39221/v1/"));
         assertEquals("http://127.0.0.1:39221", GalleryClient.normalizeBase("http://127.0.0.1:39221/"));
+    }
+
+    @Test
+    void singleArgConstructorSharesConfiguredHttpClient() {
+        GalleryClient first = new GalleryClient("http://127.0.0.1:39221");
+        GalleryClient second = new GalleryClient("http://127.0.0.1:39222");
+        assertSame(first.httpClient(), second.httpClient());
+        assertEquals(HttpClient.Redirect.NEVER, first.httpClient().followRedirects());
+        assertEquals(Optional.of(Duration.ofSeconds(5)), first.httpClient().connectTimeout());
+    }
+
+    @Test
+    void galleryWorkCachesClientByNormalizedBaseUrl() {
+        GalleryClient first = GalleryWork.client("http://127.0.0.1:39221/");
+        GalleryClient second = GalleryWork.client("http://127.0.0.1:39221/v1/");
+        assertSame(first, second);
+        assertEquals("http://127.0.0.1:39221", first.baseUrl());
+
+        GalleryClient updated = GalleryWork.client("http://127.0.0.1:39222");
+        assertNotSame(first, updated);
+        assertEquals("http://127.0.0.1:39222", updated.baseUrl());
+        assertSame(first.httpClient(), updated.httpClient());
+    }
+
+    @Test
+    void repeatedRequestsKeepSelectorThreadsConstant() throws Exception {
+        start();
+        String base = galleryUrl();
+        assertNotNull(new GalleryClient(base).list(null, null, null, 20));
+        Set<String> before = selectorThreadNames();
+        assertFalse(before.isEmpty(), "Expected at least one HttpClient selector thread after warm-up");
+
+        for (int i = 0; i < 25; i++) {
+            GalleryClient fresh = new GalleryClient(base);
+            assertNotNull(fresh.list(null, null, null, 20));
+            assertNotNull(GalleryWork.client(base + "/").equipment("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"));
+        }
+
+        Set<String> after = selectorThreadNames();
+        assertFalse(after.isEmpty(), "Expected shared HttpClient selector thread to remain alive");
+        assertTrue(before.containsAll(after), "Unexpected new selector threads: before=" + before + ", after=" + after);
+    }
+
+    private static Set<String> selectorThreadNames() {
+        return Thread.getAllStackTraces().keySet().stream()
+                .map(Thread::getName)
+                .filter(name -> name.startsWith("HttpClient-") && name.contains("SelectorManager"))
+                .collect(Collectors.toSet());
     }
 
     private GalleryClient client() throws IOException {
