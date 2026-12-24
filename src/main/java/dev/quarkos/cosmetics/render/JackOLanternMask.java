@@ -41,15 +41,18 @@ public final class JackOLanternMask {
     private static final Identifier GLOW_FRAME = Identifier.fromNamespaceAndPath("quarkos_cosmetics", "dynamic/jack_o_lantern_glow_frame");
     /** The width and height of one frame in the vertical strips. */
     private static final float FRAME = 80f;
-    private static final int FRAMES = 24;
+    static final int FRAMES = 24;
     /** Holds each candle frame for this many ticks. Matches the mcmeta frametime, with interpolation off. */
     private static final int FRAME_TICKS = 2;
     private static final String[] FACES = {"north", "south", "east", "west", "up", "down"};
-    private static final int MENU = 3;
+    private static final float[] FACE_NX = {0f, 0f, 1f, -1f, 0f, 0f};
+    private static final float[] FACE_NY = {0f, 0f, 0f, 0f, 1f, -1f};
+    private static final float[] FACE_NZ = {-1f, 1f, 0f, 0f, 0f, 0f};
+    static final int MENU = 3;
     //? if >=26.3 {
-    /*private static final boolean SHADE_MENU_CORES = true;
+    /*static final boolean SHADE_MENU_CORES = true;
     *///?} else {
-    private static final boolean SHADE_MENU_CORES = false;
+    static final boolean SHADE_MENU_CORES = false;
     //?}
 
     private static Model model;
@@ -300,53 +303,116 @@ public final class JackOLanternMask {
 
     /** World batches select one of the shell, bright cores, or red recesses. */
     private static void paint(VertexConsumer consumer, Matrix4f view, Matrix3f normals, int light, Model loaded, int frame, int kind) {
-        paint(consumer, view, normals, light, loaded, frame, kind, kind == 0 ? 255 : maskAlpha);
+        paint(consumer, view, normals, light, loaded, frame, kind, kind == 0 ? 255 : maskAlpha, spill);
     }
 
     private static void paint(VertexConsumer consumer, Matrix4f view, Matrix3f normals, int light, Model loaded,
                               int frame, int kind, int alpha) {
-        for (Cube cube : loaded.cubes) {
-            paintCube(consumer, view, normals, light, loaded, cube, frame, kind, alpha);
+        paint(consumer, view, normals, light, loaded, frame, kind, alpha, spill);
+    }
+
+    static void paint(VertexConsumer consumer, Matrix4f view, Matrix3f normals, int light, Model loaded,
+                      int frame, int kind, int alpha, boolean applySpill) {
+        BakedPass pass = loaded.pass(frame, kind);
+        int quadCount = pass.quadCount;
+        if (quadCount == 0) {
+            return;
+        }
+        float[] transformedNormals = new float[FACES.length * 3];
+        Vector3f tmpNormal = new Vector3f();
+        for (int i = 0; i < FACES.length; i++) {
+            tmpNormal.set(FACE_NX[i], FACE_NY[i], FACE_NZ[i]);
+            normals.transform(tmpNormal);
+            if (tmpNormal.lengthSquared() > 0.0001f) {
+                tmpNormal.normalize();
+            }
+            int base = i * 3;
+            transformedNormals[base] = tmpNormal.x;
+            transformedNormals[base + 1] = tmpNormal.y;
+            transformedNormals[base + 2] = tmpNormal.z;
+        }
+        boolean menu = kind == MENU;
+        boolean core = kind == MaskTexels.CORE;
+        boolean useSpill = applySpill && !menu && !core;
+        int worldBlock = useSpill ? blockLight(light) : 0;
+        int worldSky = useSpill ? skyLight(light) : 0;
+        int defaultColor = (alpha << 24) | 0xffffff;
+        int overlay = OverlayTexture.pack(0, 10);
+        float[] positions = pass.positions;
+        float[] uvs = pass.uvs;
+        byte[] faceIndices = pass.faceIndices;
+        byte[] spillBlocks = pass.spillBlocks;
+        int[] menuColors = pass.menuColors;
+        Vector3f tmpPos = new Vector3f();
+        for (int q = 0; q < quadCount; q++) {
+            int color = menu ? menuColors[q] : defaultColor;
+            int texelLight;
+            if (core) {
+                texelLight = FULL_BRIGHT;
+            } else if (menu) {
+                texelLight = spillBlocks[q] != 0 ? FULL_BRIGHT : light;
+            } else if (useSpill) {
+                int sb = spillBlocks[q];
+                texelLight = sb > worldBlock ? packLight(sb, worldSky) : light;
+            } else {
+                texelLight = light;
+            }
+            int nBase = faceIndices[q] * 3;
+            float nx = transformedNormals[nBase];
+            float ny = transformedNormals[nBase + 1];
+            float nz = transformedNormals[nBase + 2];
+            int uvBase = q * 2;
+            float tu = uvs[uvBase];
+            float tv = uvs[uvBase + 1];
+            int pBase = q * 12;
+            vertex(consumer, view, tmpPos, positions[pBase], positions[pBase + 1], positions[pBase + 2], tu, tv, overlay, texelLight, color, nx, ny, nz);
+            vertex(consumer, view, tmpPos, positions[pBase + 3], positions[pBase + 4], positions[pBase + 5], tu, tv, overlay, texelLight, color, nx, ny, nz);
+            vertex(consumer, view, tmpPos, positions[pBase + 6], positions[pBase + 7], positions[pBase + 8], tu, tv, overlay, texelLight, color, nx, ny, nz);
+            vertex(consumer, view, tmpPos, positions[pBase + 9], positions[pBase + 10], positions[pBase + 11], tu, tv, overlay, texelLight, color, nx, ny, nz);
         }
     }
 
-    private static void paintCube(VertexConsumer consumer, Matrix4f view, Matrix3f normals, int light, Model loaded, Cube cube,
-                                  int frame, int kind, int alpha) {
+    static BakedPass bakePass(Model loaded, int frame, int kind) {
+        int normalizedFrame = Math.floorMod(frame, FRAMES);
+        QuadBuilder builder = new QuadBuilder(kind == MENU);
+        for (Cube cube : loaded.cubes) {
+            bakeCube(builder, loaded, cube, normalizedFrame, kind);
+        }
+        return builder.build();
+    }
+
+    private static void bakeCube(QuadBuilder builder, Model loaded, Cube cube, int frame, int kind) {
+        // The 25 candle quads sit at z -6.1, in front of the carving, and their north UVs are
+        // one texel each. They are not in the 60-element model. Drawing them caps the holes.
+        if (cube.z0 <= -6.05f) {
+            return;
+        }
         float x0 = cube.x0;
         float y0 = cube.y0;
         float z0 = cube.z0;
         float x1 = cube.x1;
         float y1 = cube.y1;
         float z1 = cube.z1;
-        // Same outward winding as the chick cubes, in bedrock space.
-        face(consumer, view, normals, light, loaded, cube, frame, kind, alpha, "east", x1, y1, z0, x1, y1, z1, x1, y0, z1, x1, y0, z0, 1, 0, 0);
-        face(consumer, view, normals, light, loaded, cube, frame, kind, alpha, "west", x0, y1, z1, x0, y1, z0, x0, y0, z0, x0, y0, z1, -1, 0, 0);
-        face(consumer, view, normals, light, loaded, cube, frame, kind, alpha, "north", x0, y1, z0, x1, y1, z0, x1, y0, z0, x0, y0, z0, 0, 0, -1);
-        face(consumer, view, normals, light, loaded, cube, frame, kind, alpha, "south", x1, y1, z1, x0, y1, z1, x0, y0, z1, x1, y0, z1, 0, 0, 1);
-        face(consumer, view, normals, light, loaded, cube, frame, kind, alpha, "up", x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0, 0, 1, 0);
-        face(consumer, view, normals, light, loaded, cube, frame, kind, alpha, "down", x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, 0, -1, 0);
+        // Same outward winding and face order as the chick cubes, in bedrock space.
+        bakeFace(builder, loaded, cube, frame, kind, 2, x1, y1, z0, x1, y1, z1, x1, y0, z1, x1, y0, z0);
+        bakeFace(builder, loaded, cube, frame, kind, 3, x0, y1, z1, x0, y1, z0, x0, y0, z0, x0, y0, z1);
+        bakeFace(builder, loaded, cube, frame, kind, 0, x0, y1, z0, x1, y1, z0, x1, y0, z0, x0, y0, z0);
+        bakeFace(builder, loaded, cube, frame, kind, 1, x1, y1, z1, x0, y1, z1, x0, y0, z1, x1, y0, z1);
+        bakeFace(builder, loaded, cube, frame, kind, 4, x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0);
+        bakeFace(builder, loaded, cube, frame, kind, 5, x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1);
     }
 
-    private static void face(VertexConsumer consumer, Matrix4f view, Matrix3f normals, int light, Model loaded, Cube cube,
-                             int frame, int kind, int alpha, String name,
-                             float x0, float y0, float z0, float x1, float y1, float z1,
-                             float x2, float y2, float z2, float x3, float y3, float z3,
-                             float nx, float ny, float nz) {
-        // The 25 candle quads sit at z -6.1, in front of the carving, and their north UVs are
-        // one texel each. They are not in the 60-element model. Drawing them caps the holes.
-        if (cube.z0 <= -6.05f) {
-            return;
-        }
-        Uv uv = cube.uv(name);
+    private static void bakeFace(QuadBuilder builder, Model loaded, Cube cube, int frame, int kind, int faceIndex,
+                                 float x0, float y0, float z0, float x1, float y1, float z1,
+                                 float x2, float y2, float z2, float x3, float y3, float z3) {
+        Uv uv = cube.faces[faceIndex];
         if (uv == null) {
             return;
         }
-        Vector3f normal = new Vector3f(nx, ny, nz);
-        normals.transform(normal);
-        if (normal.lengthSquared() > 0.0001f) {
-            normal.normalize();
-        }
-        emitTexels(consumer, view, light, loaded, frame, normal, nx, ny, nz, alpha, kind, uv,
+        float nx = FACE_NX[faceIndex];
+        float ny = FACE_NY[faceIndex];
+        float nz = FACE_NZ[faceIndex];
+        bakeTexels(builder, loaded, frame, faceIndex, nx, ny, nz, kind, uv,
                 x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3);
     }
 
@@ -383,8 +449,8 @@ public final class JackOLanternMask {
      * Split a face on texel boundaries. Each texel keeps its own UV. The shell uses the world's
      * light. Carved texels use the glow strip's own colour. Yellow and cream cores are full bright.
      */
-    private static void emitTexels(VertexConsumer consumer, Matrix4f view, int light, Model loaded, int frame,
-                                   Vector3f normal, float nx, float ny, float nz, int alpha, int kind, Uv uv,
+    private static void bakeTexels(QuadBuilder builder, Model loaded, int frame, int faceIndex,
+                                   float nx, float ny, float nz, int kind, Uv uv,
                                    float x0, float y0, float z0, float x1, float y1, float z1,
                                    float x2, float y2, float z2, float x3, float y3, float z3) {
         float uSpan = uv.u2 - uv.u1;
@@ -430,29 +496,41 @@ public final class JackOLanternMask {
                 float uLo = Math.min(ua, ub);
                 float uHi = Math.max(ua, ub);
                 int surface = kind;
-                int color = (alpha << 24) | 0xffffff;
+                int menuColor = 0;
                 if (menu) {
                     int glow = menuTexel(loaded.glowPixels, frame, tx, ty);
                     surface = MaskTexels.glowKind(glow);
                     int texel = surface == MaskTexels.SHELL ? menuTexel(loaded.shellPixels, frame, tx, ty) : glow;
                     float shade = surface == MaskTexels.CORE && !SHADE_MENU_CORES ? 1f : faceShade;
-                    color = MaskTexels.cutoutColor(texel, shade);
-                    if (color == 0) {
+                    menuColor = MaskTexels.cutoutColor(texel, shade);
+                    if (menuColor == 0) {
                         continue;
                     }
                 } else if (carveClass(loaded, frame, tx + 0.5f, ty + 0.5f) != kind) {
                     continue;
                 }
-                float[] p00 = bilerp(uLo, vLo, x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3);
-                float[] p10 = bilerp(uHi, vLo, x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3);
-                float[] p11 = bilerp(uHi, vHi, x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3);
-                float[] p01 = bilerp(uLo, vHi, x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3);
-                int texelLight = surface == MaskTexels.CORE ? FULL_BRIGHT : light;
-                if (!menu && surface != MaskTexels.CORE && spill) {
-                    float cx = (p00[0] + p10[0] + p11[0] + p01[0]) * 0.25f;
-                    float cy = (p00[1] + p10[1] + p11[1] + p01[1]) * 0.25f;
-                    float cz = (p00[2] + p10[2] + p11[2] + p01[2]) * 0.25f;
-                    texelLight = spillLight(loaded, frame, light, surface, cx, cy, cz);
+                float p00x = bilerpAxis(uLo, vLo, x0, x1, x2, x3);
+                float p00y = bilerpAxis(uLo, vLo, y0, y1, y2, y3);
+                float p00z = bilerpAxis(uLo, vLo, z0, z1, z2, z3);
+                float p10x = bilerpAxis(uHi, vLo, x0, x1, x2, x3);
+                float p10y = bilerpAxis(uHi, vLo, y0, y1, y2, y3);
+                float p10z = bilerpAxis(uHi, vLo, z0, z1, z2, z3);
+                float p11x = bilerpAxis(uHi, vHi, x0, x1, x2, x3);
+                float p11y = bilerpAxis(uHi, vHi, y0, y1, y2, y3);
+                float p11z = bilerpAxis(uHi, vHi, z0, z1, z2, z3);
+                float p01x = bilerpAxis(uLo, vHi, x0, x1, x2, x3);
+                float p01y = bilerpAxis(uLo, vHi, y0, y1, y2, y3);
+                float p01z = bilerpAxis(uLo, vHi, z0, z1, z2, z3);
+                float cx = (p00x + p10x + p11x + p01x) * 0.25f;
+                float cy = (p00y + p10y + p11y + p01y) * 0.25f;
+                float cz = (p00z + p10z + p11z + p01z) * 0.25f;
+                byte spillBlock;
+                if (menu) {
+                    spillBlock = (byte) (surface == MaskTexels.CORE ? 15 : 0);
+                } else if (surface != MaskTexels.CORE) {
+                    spillBlock = spillBlock(loaded, frame, surface, cx, cy, cz);
+                } else {
+                    spillBlock = 0;
                 }
                 // The world samplers address one 80×80 frame. Sample the center of each texel.
                 float tu = (tx + 0.5f) / FRAME;
@@ -460,9 +538,8 @@ public final class JackOLanternMask {
                 float overlap = surface == MaskTexels.SHELL ? SHELL_OVERLAP : 0.02f;
                 // The flame sits a hair in front of the red recess so the two do not fight for depth.
                 float bias = surface == MaskTexels.CORE ? 0.08f : surface == MaskTexels.RECESS ? 0.04f : 0f;
-                emit(consumer, view, texelLight, normal, bias, nx, ny, nz, color, tu, tv, tu, tv, overlap, 0f,
-                        p00[0], p00[1], p00[2], p10[0], p10[1], p10[2],
-                        p11[0], p11[1], p11[2], p01[0], p01[1], p01[2]);
+                builder.addQuad(faceIndex, spillBlock, menuColor, tu, tv, bias, nx, ny, nz, overlap,
+                        cx, cy, cz, p00x, p00y, p00z, p10x, p10y, p10z, p11x, p11y, p11z, p01x, p01y, p01z);
             }
         }
     }
@@ -482,19 +559,19 @@ public final class JackOLanternMask {
     private static final int SPILL_STEP_DROP = 2;
 
     /**
-     * Block light for a shell or recess texel near the eyes and mouth. Day sky light is left alone.
-     * A recess is one step dimmer than the rind at the same distance. Outside the radius, the world wins.
+     * Block-light level for a shell or recess texel near the eyes and mouth, or 0 outside the radius.
+     * Day sky light is left alone. A recess is one step dimmer than the rind at the same distance.
      */
-    private static int spillLight(Model loaded, int frame, int world, int kind, float x, float y, float z) {
+    static byte spillBlock(Model loaded, int frame, int kind, float x, float y, float z) {
         // Sky light level stays 15 on the surface at night. The lightmap darkens that column.
         // Block light is what still glows, so the spill is extra block light, not a sky test.
         float dist = openingDistance(loaded, x, y, z);
         if (dist == Float.MAX_VALUE) {
-            return world;
+            return 0;
         }
         float texels = dist / TEXEL;
         if (texels >= SPILL_RADIUS) {
-            return world;
+            return 0;
         }
         int step = (int) Math.floor(texels / (SPILL_RADIUS / SPILL_STEPS));
         if (step >= SPILL_STEPS) {
@@ -506,19 +583,30 @@ public final class JackOLanternMask {
         }
         int drop = SPILL_FIRST_DROP + step * SPILL_STEP_DROP + (kind == 2 ? 2 : 0);
         int block = candle - drop;
-        if (block <= 0) {
-            return world;
-        }
+        return block > 0 ? (byte) block : 0;
+    }
+
+    static int blockLight(int packed) {
         //? if >=26.3 {
-        /*if (block <= LightCoordsUtil.block(world)) {
-            return world;
-        }
-        return LightCoordsUtil.pack(block, LightCoordsUtil.sky(world));
+        /*return LightCoordsUtil.block(packed);
         *///?} else {
-        if (block <= LightTexture.block(world)) {
-            return world;
-        }
-        return LightTexture.pack(block, LightTexture.sky(world));
+        return LightTexture.block(packed);
+        //?}
+    }
+
+    static int skyLight(int packed) {
+        //? if >=26.3 {
+        /*return LightCoordsUtil.sky(packed);
+        *///?} else {
+        return LightTexture.sky(packed);
+        //?}
+    }
+
+    static int packLight(int block, int sky) {
+        //? if >=26.3 {
+        /*return LightCoordsUtil.pack(block, sky);
+        *///?} else {
+        return LightTexture.pack(block, sky);
         //?}
     }
 
@@ -554,54 +642,20 @@ public final class JackOLanternMask {
         return 0f;
     }
 
-    private static float[] bilerp(float u, float v,
-                                  float x0, float y0, float z0, float x1, float y1, float z1,
-                                  float x2, float y2, float z2, float x3, float y3, float z3) {
-        float x = (1f - v) * ((1f - u) * x0 + u * x1) + v * ((1f - u) * x3 + u * x2);
-        float y = (1f - v) * ((1f - u) * y0 + u * y1) + v * ((1f - u) * y3 + u * y2);
-        float z = (1f - v) * ((1f - u) * z0 + u * z1) + v * ((1f - u) * z3 + u * z2);
-        return new float[] {x, y, z};
+    private static float bilerpAxis(float u, float v, float a0, float a1, float a2, float a3) {
+        return (1f - v) * ((1f - u) * a0 + u * a1) + v * ((1f - u) * a3 + u * a2);
     }
 
-    private static void emit(VertexConsumer consumer, Matrix4f view, int light, Vector3f normal, float bias,
-                             float nx, float ny, float nz, int color,
-                             float u0, float v0, float u1, float v1, float overlap, float zNudge,
-                             float x0, float y0, float z0, float x1, float y1, float z1,
-                             float x2, float y2, float z2, float x3, float y3, float z3) {
-        // Push each corner out so neighboring quads overlap and the rasterizer cannot leave a crack.
-        float[] xs = {x0, x1, x2, x3};
-        float[] ys = {y0, y1, y2, y3};
-        float[] zs = {z0, z1, z2, z3};
-        float cx = (x0 + x1 + x2 + x3) * 0.25f;
-        float cy = (y0 + y1 + y2 + y3) * 0.25f;
-        float cz = (z0 + z1 + z2 + z3) * 0.25f;
-        for (int i = 0; i < 4; i++) {
-            float dx = xs[i] - cx;
-            float dy = ys[i] - cy;
-            float dz = zs[i] - cz;
-            float len = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
-            if (len > 1.0e-4f && overlap > 0f) {
-                float scale = overlap / len;
-                xs[i] += dx * scale;
-                ys[i] += dy * scale;
-                // Z stays put. Growing it laid the next strip on this one and the two hatched.
-            }
-            zs[i] -= zNudge;
-        }
-        vertex(consumer, view, xs[0] + nx * bias, ys[0] + ny * bias, zs[0] + nz * bias, u0, v0, light, color, normal);
-        vertex(consumer, view, xs[1] + nx * bias, ys[1] + ny * bias, zs[1] + nz * bias, u1, v0, light, color, normal);
-        vertex(consumer, view, xs[2] + nx * bias, ys[2] + ny * bias, zs[2] + nz * bias, u1, v1, light, color, normal);
-        vertex(consumer, view, xs[3] + nx * bias, ys[3] + ny * bias, zs[3] + nz * bias, u0, v1, light, color, normal);
-    }
-
-    private static void vertex(VertexConsumer consumer, Matrix4f view, float x, float y, float z,
-                               float u, float v, int light, int color, Vector3f normal) {
-        consumer.addVertex(view, x, y, z)
+    private static void vertex(VertexConsumer consumer, Matrix4f view, Vector3f tmpPos, float x, float y, float z,
+                               float u, float v, int overlay, int light, int color,
+                               float nx, float ny, float nz) {
+        view.transformPosition(x, y, z, tmpPos);
+        consumer.addVertex(tmpPos.x, tmpPos.y, tmpPos.z)
                 .setColor(color)
                 .setUv(u, v)
-                .setOverlay(OverlayTexture.pack(0, 10))
+                .setOverlay(overlay)
                 .setLight(light)
-                .setNormal(normal.x, normal.y, normal.z);
+                .setNormal(nx, ny, nz);
     }
 
     static boolean modelReady() {
@@ -621,7 +675,105 @@ public final class JackOLanternMask {
         return model;
     }
 
-    private static final class Model {
+    static final class BakedPass {
+        final int quadCount;
+        final float[] positions;
+        final float[] uvs;
+        final byte[] faceIndices;
+        final byte[] spillBlocks;
+        final int[] menuColors;
+
+        BakedPass(int quadCount, float[] positions, float[] uvs, byte[] faceIndices, byte[] spillBlocks, int[] menuColors) {
+            this.quadCount = quadCount;
+            this.positions = positions;
+            this.uvs = uvs;
+            this.faceIndices = faceIndices;
+            this.spillBlocks = spillBlocks;
+            this.menuColors = menuColors;
+        }
+    }
+
+    private static final class QuadBuilder {
+        private static final int INITIAL_CAPACITY = 64;
+        private int count;
+        private float[] positions = new float[INITIAL_CAPACITY * 12];
+        private float[] uvs = new float[INITIAL_CAPACITY * 2];
+        private byte[] faceIndices = new byte[INITIAL_CAPACITY];
+        private byte[] spillBlocks = new byte[INITIAL_CAPACITY];
+        private int[] menuColors;
+
+        QuadBuilder(boolean menu) {
+            this.menuColors = menu ? new int[INITIAL_CAPACITY] : null;
+        }
+
+        void addQuad(int faceIndex, byte spillBlock, int menuColor, float tu, float tv,
+                     float bias, float nx, float ny, float nz, float overlap,
+                     float cx, float cy, float cz,
+                     float x0, float y0, float z0, float x1, float y1, float z1,
+                     float x2, float y2, float z2, float x3, float y3, float z3) {
+            ensureCapacity(count + 1);
+            int pBase = count * 12;
+            writeCorner(pBase, x0, y0, z0, cx, cy, cz, overlap, bias, nx, ny, nz);
+            writeCorner(pBase + 3, x1, y1, z1, cx, cy, cz, overlap, bias, nx, ny, nz);
+            writeCorner(pBase + 6, x2, y2, z2, cx, cy, cz, overlap, bias, nx, ny, nz);
+            writeCorner(pBase + 9, x3, y3, z3, cx, cy, cz, overlap, bias, nx, ny, nz);
+            int uvBase = count * 2;
+            uvs[uvBase] = tu;
+            uvs[uvBase + 1] = tv;
+            faceIndices[count] = (byte) faceIndex;
+            spillBlocks[count] = spillBlock;
+            if (menuColors != null) {
+                menuColors[count] = menuColor;
+            }
+            count++;
+        }
+
+        private void writeCorner(int offset, float x, float y, float z,
+                                 float cx, float cy, float cz, float overlap,
+                                 float bias, float nx, float ny, float nz) {
+            // Push each corner out so neighboring quads overlap and the rasterizer cannot leave a crack.
+            float dx = x - cx;
+            float dy = y - cy;
+            float dz = z - cz;
+            float len = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
+            if (len > 1.0e-4f && overlap > 0f) {
+                float scale = overlap / len;
+                x += dx * scale;
+                y += dy * scale;
+                // Z stays put. Growing it laid the next strip on this one and the two hatched.
+            }
+            positions[offset] = x + nx * bias;
+            positions[offset + 1] = y + ny * bias;
+            positions[offset + 2] = z + nz * bias;
+        }
+
+        private void ensureCapacity(int needed) {
+            if (needed <= faceIndices.length) {
+                return;
+            }
+            int next = Math.max(needed, faceIndices.length * 2);
+            positions = java.util.Arrays.copyOf(positions, next * 12);
+            uvs = java.util.Arrays.copyOf(uvs, next * 2);
+            faceIndices = java.util.Arrays.copyOf(faceIndices, next);
+            spillBlocks = java.util.Arrays.copyOf(spillBlocks, next);
+            if (menuColors != null) {
+                menuColors = java.util.Arrays.copyOf(menuColors, next);
+            }
+        }
+
+        BakedPass build() {
+            return new BakedPass(
+                    count,
+                    java.util.Arrays.copyOf(positions, count * 12),
+                    java.util.Arrays.copyOf(uvs, count * 2),
+                    java.util.Arrays.copyOf(faceIndices, count),
+                    java.util.Arrays.copyOf(spillBlocks, count),
+                    menuColors == null ? null : java.util.Arrays.copyOf(menuColors, count)
+            );
+        }
+    }
+
+    static final class Model {
         final float textureWidth;
         final float textureHeight;
         final List<Cube> cubes;
@@ -633,6 +785,8 @@ public final class JackOLanternMask {
         final float[] openings;
         /** Block light of a bright candle frame, one entry per glow frame. Rings subtract from this. */
         final int[] frameLight;
+        /** Cached baked quad arrays indexed by normalized frame (0..23) and pass kind (0..3). */
+        final BakedPass[][] bakedPasses = new BakedPass[FRAMES][4];
 
         Model(float textureWidth, float textureHeight, List<Cube> cubes, SkinImages.Pixels glowPixels,
               SkinImages.Pixels shellPixels, float[] openings, int[] frameLight) {
@@ -645,14 +799,32 @@ public final class JackOLanternMask {
             this.frameLight = frameLight;
         }
 
+        BakedPass pass(int frame, int kind) {
+            int index = Math.floorMod(frame, FRAMES);
+            BakedPass cached = bakedPasses[index][kind];
+            if (cached == null) {
+                cached = bakePass(this, index, kind);
+                bakedPasses[index][kind] = cached;
+            }
+            return cached;
+        }
+
         static Model parse() {
-            com.fasterxml.jackson.databind.JsonNode root;
             var resource = Minecraft.getInstance().getResourceManager().getResource(GEO);
             if (resource.isEmpty()) {
                 throw new IllegalStateException("missing " + GEO);
             }
             try (InputStream stream = resource.get().open()) {
-                root = new com.fasterxml.jackson.databind.ObjectMapper().readTree(stream);
+                return parse(stream, SkinImages.read(GLOW), SkinImages.read(TEXTURE));
+            } catch (Exception ex) {
+                throw new IllegalStateException("missing " + GEO, ex);
+            }
+        }
+
+        static Model parse(InputStream geoStream, SkinImages.Pixels glowPixels, SkinImages.Pixels shellPixels) {
+            com.fasterxml.jackson.databind.JsonNode root;
+            try {
+                root = new com.fasterxml.jackson.databind.ObjectMapper().readTree(geoStream);
             } catch (Exception ex) {
                 throw new IllegalStateException("missing " + GEO, ex);
             }
@@ -660,8 +832,6 @@ public final class JackOLanternMask {
             com.fasterxml.jackson.databind.JsonNode description = geometry.path("description");
             float width = (float) description.path("texture_width").asDouble(80);
             float height = (float) description.path("texture_height").asDouble(80);
-            SkinImages.Pixels glowPixels = SkinImages.read(GLOW);
-            SkinImages.Pixels shellPixels = SkinImages.read(TEXTURE);
             boolean[] glow = glowMask(glowPixels);
             List<Cube> cubes = new ArrayList<>();
             for (com.fasterxml.jackson.databind.JsonNode bone : geometry.path("bones")) {
@@ -774,7 +944,7 @@ public final class JackOLanternMask {
         }
     }
 
-    private static final class Uv {
+    static final class Uv {
         final float u1;
         final float v1;
         final float u2;
@@ -790,7 +960,7 @@ public final class JackOLanternMask {
         }
     }
 
-    private static final class Cube {
+    static final class Cube {
         final float x0;
         final float y0;
         final float z0;
