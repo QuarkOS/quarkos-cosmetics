@@ -1,6 +1,7 @@
 package dev.quarkos.cosmetics.render;
 
 import com.mojang.blaze3d.platform.NativeImage;
+import dev.quarkos.cosmetics.config.WardrobeScreen;
 import dev.quarkos.cosmetics.model.CosmeticModel;
 import dev.quarkos.cosmetics.model.Slot;
 import net.minecraft.client.Minecraft;
@@ -12,19 +13,38 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 
 public final class ModelLibrary {
     private static final Logger LOGGER = LoggerFactory.getLogger("quarkos_cosmetics");
-    private static final Map<String, Resolved> PACKED = new LinkedHashMap<>();
     private static final Map<String, Resolved> GALLERY = new LinkedHashMap<>();
     private static final Set<Identifier> PACKED_STRIPS = new HashSet<>();
-    private static boolean loaded;
-    private static List<PackedCatalog.Result> catalog = List.of();
+    private static final AtomicLong GENERATION = new AtomicLong();
+    private static final Object LOAD_LOCK = new Object();
+    private static final ExecutorService LOADER = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "quarkos-catalog-loader");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    private static volatile Snapshot snapshot = Snapshot.EMPTY;
+    private static volatile CompletableFuture<Snapshot> inFlight;
+    private static long inFlightGeneration = -1L;
+    private static long notifiedGeneration = -1L;
+
+    private record Snapshot(Map<String, Resolved> packed, List<PackedCatalog.Result> catalog, boolean loaded) {
+        static final Snapshot EMPTY = new Snapshot(Map.of(), List.of(), false);
+    }
 
     private ModelLibrary() {
     }
@@ -44,8 +64,8 @@ public final class ModelLibrary {
     }
 
     public static List<ModelCheck> modelChecks() {
-        ensure();
-        return catalog.stream().map(result -> {
+        awaitLoaded();
+        return snapshot.catalog().stream().map(result -> {
             PackedCatalog.Item item = result.item();
             if (item == null) {
                 return new ModelCheck(result.id(), result.slot(), false, 0, "none", result.error());
@@ -61,13 +81,101 @@ public final class ModelLibrary {
         }).toList();
     }
 
+    public static boolean isLoading() {
+        return !snapshot.loaded() && inFlight != null;
+    }
+
+    public static void preload() {
+        if (snapshot.loaded() || inFlight != null) {
+            return;
+        }
+        Minecraft minecraft = Minecraft.getInstance();
+        if (minecraft == null) {
+            return;
+        }
+        ResourceManager resources = minecraft.getResourceManager();
+        preload(path -> {
+            var resource = resources.getResource(location(path));
+            return resource.isEmpty() ? null : resource.get().open();
+        }, minecraft::execute, ModelLibrary::refreshWardrobeScreen);
+    }
+
+    static CompletableFuture<Snapshot> preload(PackedCatalog.Assets assets, Executor commitExecutor, Runnable onCommit) {
+        final long gen;
+        final CompletableFuture<Snapshot> future;
+        synchronized (LOAD_LOCK) {
+            if (snapshot.loaded()) {
+                return CompletableFuture.completedFuture(snapshot);
+            }
+            if (inFlight != null) {
+                return inFlight;
+            }
+            gen = GENERATION.get();
+            future = new CompletableFuture<>();
+            inFlight = future;
+            inFlightGeneration = gen;
+        }
+        LOADER.execute(() -> {
+            Snapshot built = loadSnapshot(assets);
+            future.complete(built);
+            commitExecutor.execute(() -> {
+                if (commitOnClient(gen, built, future) && onCommit != null) {
+                    onCommit.run();
+                }
+            });
+        });
+        return future;
+    }
+
+    public static void awaitLoaded() {
+        while (!snapshot.loaded()) {
+            preload();
+            CompletableFuture<Snapshot> future;
+            long gen;
+            synchronized (LOAD_LOCK) {
+                if (snapshot.loaded()) {
+                    return;
+                }
+                future = inFlight;
+                gen = inFlightGeneration;
+            }
+            if (future == null) {
+                return;
+            }
+            Snapshot built = future.join();
+            synchronized (LOAD_LOCK) {
+                if (gen == GENERATION.get()) {
+                    if (!snapshot.loaded()) {
+                        snapshot = built;
+                    }
+                    if (inFlight == future) {
+                        inFlight = null;
+                        inFlightGeneration = -1L;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
     public static void clearPacked() {
-        var textures = Minecraft.getInstance().getTextureManager();
-        PACKED_STRIPS.forEach(textures::release);
+        Minecraft minecraft = Minecraft.getInstance();
+        if (minecraft != null) {
+            var textures = minecraft.getTextureManager();
+            PACKED_STRIPS.forEach(textures::release);
+        }
         PACKED_STRIPS.clear();
-        loaded = false;
-        PACKED.clear();
-        catalog = List.of();
+        resetPacked();
+        preload();
+    }
+
+    static void resetPacked() {
+        synchronized (LOAD_LOCK) {
+            GENERATION.incrementAndGet();
+            snapshot = Snapshot.EMPTY;
+            inFlight = null;
+            inFlightGeneration = -1L;
+        }
     }
 
     static Identifier location(String path) {
@@ -75,21 +183,22 @@ public final class ModelLibrary {
     }
 
     public static List<Resolved> packed() {
-        ensure();
-        return List.copyOf(PACKED.values());
+        Snapshot current = currentSnapshot();
+        return current.packed().isEmpty() ? List.of() : List.copyOf(current.packed().values());
     }
 
     public static Resolved packedById(String id) {
-        ensure();
-        return PACKED.get(id);
+        if (id == null || id.isBlank()) {
+            return null;
+        }
+        return currentSnapshot().packed().get(id);
     }
 
     public static Resolved resolve(String id) {
         if (id == null || id.isBlank()) {
             return null;
         }
-        ensure();
-        Resolved packed = PACKED.get(id);
+        Resolved packed = currentSnapshot().packed().get(id);
         if (packed != null) {
             return packed;
         }
@@ -112,22 +221,54 @@ public final class ModelLibrary {
         }
     }
 
-    private static void ensure() {
-        if (loaded) {
-            return;
+    private static Snapshot currentSnapshot() {
+        Snapshot current = snapshot;
+        if (!current.loaded()) {
+            preload();
+            current = snapshot;
         }
+        return current;
+    }
+
+    private static boolean commitOnClient(long gen, Snapshot built, CompletableFuture<Snapshot> future) {
+        synchronized (LOAD_LOCK) {
+            if (gen != GENERATION.get()) {
+                return false;
+            }
+            if (!snapshot.loaded()) {
+                snapshot = built;
+            }
+            if (inFlight == future) {
+                inFlight = null;
+                inFlightGeneration = -1L;
+            }
+            if (notifiedGeneration == gen) {
+                return false;
+            }
+            notifiedGeneration = gen;
+            return true;
+        }
+    }
+
+    private static void refreshWardrobeScreen() {
         Minecraft minecraft = Minecraft.getInstance();
         if (minecraft == null) {
             return;
         }
-        loaded = true;
-        ResourceManager resources = minecraft.getResourceManager();
+        //? if >=26.3 {
+        /*if (minecraft.gui.screen() instanceof WardrobeScreen wardrobe) {
+        *///?} else {
+        if (minecraft.screen instanceof WardrobeScreen wardrobe) {
+        //?}
+            wardrobe.rebuild();
+        }
+    }
+
+    private static Snapshot loadSnapshot(PackedCatalog.Assets assets) {
         try {
-            catalog = PackedCatalog.load(path -> {
-                var resource = resources.getResource(location(path));
-                return resource.isEmpty() ? null : resource.get().open();
-            });
-            for (PackedCatalog.Result result : catalog) {
+            List<PackedCatalog.Result> results = PackedCatalog.load(assets);
+            Map<String, Resolved> packed = new LinkedHashMap<>();
+            for (PackedCatalog.Result result : results) {
                 PackedCatalog.Item item = result.item();
                 if (item == null) {
                     LOGGER.error("{} failed to load: {}", result.id(), result.error());
@@ -135,12 +276,13 @@ public final class ModelLibrary {
                 }
                 PackedCatalog.Entry entry = item.entry();
                 PackedCatalog.Texture base = item.base();
-                PACKED.put(entry.id(), new Resolved(entry.id(), entry.name(), entry.description(), entry.slot(),
+                packed.put(entry.id(), new Resolved(entry.id(), entry.name(), entry.description(), entry.slot(),
                         item.packed(), location(base.path()), base.frames().width(), base.frames().height(), base.png(), item));
             }
+            return new Snapshot(Collections.unmodifiableMap(packed), List.copyOf(results), true);
         } catch (IOException | RuntimeException ex) {
-            catalog = List.of(new PackedCatalog.Result("<catalog>", "none", null, ex.toString()));
             LOGGER.error("Could not load the cosmetics catalog", ex);
+            return new Snapshot(Map.of(), List.of(new PackedCatalog.Result("<catalog>", "none", null, ex.toString())), true);
         }
     }
 

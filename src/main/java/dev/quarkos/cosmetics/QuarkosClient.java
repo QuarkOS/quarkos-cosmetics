@@ -4,6 +4,7 @@ import com.mojang.blaze3d.platform.InputConstants;
 import dev.quarkos.cosmetics.config.ClientSettings;
 import dev.quarkos.cosmetics.config.WardrobeScreen;
 import dev.quarkos.cosmetics.harness.ClientHarness;
+import dev.quarkos.cosmetics.render.ModelLibrary;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.resources.Identifier;
@@ -46,6 +47,7 @@ public final class QuarkosClient {
             ready = true;
             ClientSettings.load(minecraft.gameDirectory.toPath());
             EarsBridge.install();
+            ModelLibrary.preload();
         }
         ClientHarness.tick(minecraft);
         //? if >=26.3 {

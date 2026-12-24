@@ -293,6 +293,7 @@ public final class GalleryWork {
                 GalleryClient client = client();
                 String id = settings.chickGallery.get(perch);
                 if (id == null || id.isBlank()) {
+                    ModelLibrary.awaitLoaded();
                     ModelLibrary.Resolved resolved = ModelLibrary.resolve(Chick.ID);
                     if (resolved == null || resolved.png() == null) {
                         throw new GalleryException(400, "validation_failed", "The chick model is not loaded.");
@@ -335,7 +336,8 @@ public final class GalleryWork {
                     EquipmentMirror.accept(uuid, equipment);
                     for (Slot slot : Slot.values()) {
                         String id = equipment.id(slot);
-                        if (id != null && !id.isBlank() && ModelLibrary.resolve(id) == null) {
+                        if (id != null && !id.isBlank() && ModelLibrary.resolve(id) == null
+                                && !(ModelLibrary.isLoading() && id.startsWith("quarkos:"))) {
                             fetchModel(id);
                         }
                     }

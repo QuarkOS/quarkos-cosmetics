@@ -696,6 +696,7 @@ public final class ClientHarness {
     }
 
     private static List<Shot> modelShots() {
+        ModelLibrary.awaitLoaded();
         List<Shot> shots = new ArrayList<>();
         for (ModelLibrary.Resolved model : ModelLibrary.packed()) {
             if (!model.blockato()) {

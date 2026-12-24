@@ -275,7 +275,7 @@ public final class WardrobeScreen extends Screen {
             Rect none = metrics.card(0, 0);
             int left = none.right() + 12;
             emptyWardrobe = new Rect(left, none.y() + 8, collection.grid().right() - left, 17);
-            if (ClientSettings.GALLERY_ENABLED && emptyWardrobe.w() >= 89 && none.h() >= 48) {
+            if (!ModelLibrary.isLoading() && ClientSettings.GALLERY_ENABLED && emptyWardrobe.w() >= 89 && none.h() >= 48) {
                 button(new Rect(left, emptyWardrobe.bottom() + 3, 89, 18), "Browse gallery", () -> open(View.GALLERY));
             }
         }
@@ -666,7 +666,9 @@ public final class WardrobeScreen extends Screen {
         Rect details = collection.equipped();
         String equipped = ClientSettings.get().equippedId(slot);
         ModelLibrary.Resolved model = ModelLibrary.resolve(equipped);
-        String name = model != null ? model.name() : equipped.isBlank() ? "None" : "Unavailable cosmetic";
+        boolean loading = ModelLibrary.isLoading();
+        String name = model != null ? model.name() : equipped.isBlank() ? "None"
+                : loading ? "Loading cosmetics…" : "Unavailable cosmetic";
         int labelWidth = details.w() - (CosmeticDrawer.canTint(equipped) ? 176 : 112);
         UiTheme.frame(graphics, details, UiTheme.STAGE, UiTheme.BORDER);
         UiTheme.text(graphics, font, "Equipped", new Rect(details.x() + 7, details.y() + 3, labelWidth, 12), UiTheme.MUTED);
@@ -679,7 +681,7 @@ public final class WardrobeScreen extends Screen {
             UiTheme.frame(graphics, collection.colour(), UiTheme.STAGE, UiTheme.BORDER);
         }
         if (emptyWardrobe != null) {
-            UiTheme.text(graphics, font, "No packed cosmetics in this category.", emptyWardrobe, UiTheme.MUTED);
+            UiTheme.text(graphics, font, loading ? "Loading cosmetics…" : "No packed cosmetics in this category.", emptyWardrobe, UiTheme.MUTED);
         }
     }
 

@@ -34,6 +34,7 @@ final class ReleaseModelCapture {
     }
 
     static List<Frame> prepare(Path shots) {
+        ModelLibrary.awaitLoaded();
         var models = ModelLibrary.packed();
         try {
             Path plan = Path.of(System.getProperty("quarkos_cosmetics.releasePlan"));
