@@ -13,8 +13,11 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * Gallery calls leave the client thread. The bearer token stays in memory.
@@ -31,6 +34,11 @@ public final class GalleryWork {
         thread.setDaemon(true);
         return thread;
     });
+    private static final ExecutorService POLL_EXEC = Executors.newFixedThreadPool(2, runnable -> {
+        Thread thread = new Thread(runnable, "quarkos-gallery-poll");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     private static volatile String bearer;
     private static volatile String status = "Gallery idle.";
@@ -39,6 +47,13 @@ public final class GalleryWork {
     private static volatile BrowseView browseView = new BrowseView(null, BrowseStatus.IDLE);
     private static int reportIndex;
     private static final Set<String> PREVIEW_REQUESTS = new HashSet<>();
+    private static final Set<String> INFLIGHT_MODELS = ConcurrentHashMap.newKeySet();
+
+    /** Tests only: overridable client-thread and model-library hooks. */
+    static volatile Consumer<Runnable> clientDispatcher = runnable -> Minecraft.getInstance().execute(runnable);
+    static volatile Predicate<String> isModelResolved = id -> ModelLibrary.resolve(id) != null;
+    static volatile Consumer<GalleryClient.Detail> modelRememberer = GalleryWork::remember;
+    static volatile Runnable screenRefresher = GalleryWork::refreshWardrobeScreen;
 
     public enum SignInStatus { SIGNED_OUT, SIGNING_IN, SIGNED_IN, ERROR }
 
@@ -328,14 +343,14 @@ public final class GalleryWork {
     }
 
     public static void refreshEquipment(String uuid) {
-        EXEC.execute(() -> {
+        POLL_EXEC.execute(() -> {
             try {
                 GalleryClient.Equipment equipment = client().equipment(uuid);
                 onClient(() -> {
                     EquipmentMirror.accept(uuid, equipment);
                     for (Slot slot : Slot.values()) {
                         String id = equipment.id(slot);
-                        if (id != null && !id.isBlank() && ModelLibrary.resolve(id) == null) {
+                        if (id != null && !id.isBlank() && !isModelResolved.test(id)) {
                             fetchModel(id);
                         }
                     }
@@ -346,15 +361,57 @@ public final class GalleryWork {
         });
     }
 
-    private static void fetchModel(String id) {
-        EXEC.execute(() -> {
-            try {
-                GalleryClient.Detail detail = client().cosmetic(id);
-                onClient(() -> remember(detail));
-            } catch (Exception ignored) {
-                // A missing model leaves that slot empty until the next refresh.
+    static void fetchModel(String id) {
+        if (id == null || id.isBlank() || isModelResolved.test(id) || !INFLIGHT_MODELS.add(id)) {
+            return;
+        }
+        boolean submitted = false;
+        try {
+            POLL_EXEC.execute(() -> {
+                boolean handedOff = false;
+                try {
+                    if (isModelResolved.test(id)) {
+                        return;
+                    }
+                    GalleryClient.Detail detail = client().cosmetic(id);
+                    onClient(() -> {
+                        try {
+                            modelRememberer.accept(detail);
+                        } finally {
+                            INFLIGHT_MODELS.remove(id);
+                        }
+                    });
+                    handedOff = true;
+                } catch (Exception ignored) {
+                    // A missing model leaves that slot empty until the next refresh.
+                } finally {
+                    if (!handedOff) {
+                        INFLIGHT_MODELS.remove(id);
+                    }
+                }
+            });
+            submitted = true;
+        } finally {
+            if (!submitted) {
+                INFLIGHT_MODELS.remove(id);
             }
-        });
+        }
+    }
+
+    static boolean isModelFetchInFlight(String id) {
+        return INFLIGHT_MODELS.contains(id);
+    }
+
+    static void resetForTests() {
+        INFLIGHT_MODELS.clear();
+        PREVIEW_REQUESTS.clear();
+        browse = List.of();
+        browseView = new BrowseView(null, BrowseStatus.IDLE);
+        status = "Gallery idle.";
+        clientDispatcher = runnable -> Minecraft.getInstance().execute(runnable);
+        isModelResolved = id -> ModelLibrary.resolve(id) != null;
+        modelRememberer = GalleryWork::remember;
+        screenRefresher = GalleryWork::refreshWardrobeScreen;
     }
 
     private static void remember(GalleryClient.Detail detail) {
@@ -392,10 +449,14 @@ public final class GalleryWork {
     }
 
     private static void onClient(Runnable runnable) {
-        Minecraft.getInstance().execute(runnable);
+        clientDispatcher.accept(runnable);
     }
 
     private static void refreshScreen() {
+        screenRefresher.run();
+    }
+
+    private static void refreshWardrobeScreen() {
         Minecraft minecraft = Minecraft.getInstance();
         //? if >=26.3 {
         /*if (minecraft.gui.screen() instanceof WardrobeScreen wardrobe) {
