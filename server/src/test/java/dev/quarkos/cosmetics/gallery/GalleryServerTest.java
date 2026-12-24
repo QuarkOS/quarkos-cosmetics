@@ -276,11 +276,36 @@ class GalleryServerTest {
         assertTrue(wearing.json.path("slots").path("back").isNull());
     }
 
+    @Test
+    void issuedChallengeUsesDomainSeparatedPrefixAndRejectsForeignFormats() throws Exception {
+        Response challenge = send("POST", "/v1/session/challenges", null, null);
+        assertEquals(201, challenge.status);
+        String serverId = challenge.json.get("serverId").asText();
+        assertEquals(35, serverId.length());
+        assertTrue(serverId.startsWith("qc-"));
+        assertTrue(Ids.SERVER_ID.matcher(serverId).matches());
+
+        String[] rejected = {
+                "0123456789abcdef0123456789abcdef",
+                "7c9d5b0044c1308c9a0db7720c3b5c4d2e1b8f0a",
+                "-7c9d5b0044c1308c9a0db7720c3b5c4d2e1b8f0a",
+                "qc-0123456789abcdef0123456789abcdef"
+        };
+        for (String candidate : rejected) {
+            mojang.allow("Ada", candidate, ADA);
+            Response res = send("POST", "/v1/session",
+                    "{\"username\":\"Ada\",\"serverId\":\"" + candidate + "\"}", null);
+            assertEquals(400, res.status, "Expected 400 for serverId: " + candidate);
+            assertEquals("unknown_server_id", res.json.get("error").asText());
+        }
+    }
+
     private String signIn(String name, String rawUuid) throws Exception {
         Response challenge = send("POST", "/v1/session/challenges", null, null);
         assertEquals(201, challenge.status);
         String serverId = challenge.json.get("serverId").asText();
-        assertEquals(32, serverId.length());
+        assertEquals(35, serverId.length());
+        assertTrue(Ids.SERVER_ID.matcher(serverId).matches());
         mojang.allow(name, serverId, rawUuid);
         Response session = send("POST", "/v1/session",
                 "{\"username\":\"" + name + "\",\"serverId\":\"" + serverId + "\"}", null);

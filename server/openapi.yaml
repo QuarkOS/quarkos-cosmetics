@@ -470,7 +470,7 @@ components:
       properties:
         serverId:
           type: string
-          pattern: "^[0-9a-f]{32}$"
+          pattern: "^qc-[0-9a-f]{32}$"
         expiresAt:
           type: string
           format: date-time

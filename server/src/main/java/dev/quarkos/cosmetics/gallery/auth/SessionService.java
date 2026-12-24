@@ -26,6 +26,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class SessionService {
     static final int MAX_OPEN_CHALLENGES = 1000;
+    private static final String SERVER_ID_PREFIX = "qc-";
     private static final Set<String> SESSION_FIELDS = Set.of("username", "serverId");
 
     private final GalleryStore store;
@@ -51,7 +52,7 @@ public final class SessionService {
         }
         byte[] bytes = new byte[16];
         random.nextBytes(bytes);
-        String serverId = HexFormat.of().formatHex(bytes);
+        String serverId = SERVER_ID_PREFIX + HexFormat.of().formatHex(bytes);
         Instant expiresAt = now().plus(challengeTtl);
         challenges.put(serverId, expiresAt);
         Map<String, Object> body = new LinkedHashMap<>();
