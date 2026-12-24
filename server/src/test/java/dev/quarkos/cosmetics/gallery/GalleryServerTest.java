@@ -20,9 +20,16 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -276,6 +283,86 @@ class GalleryServerTest {
         assertTrue(wearing.json.path("slots").path("back").isNull());
     }
 
+    @Test
+    void enforcesPerPlayerPublishQuotasUnderConcurrency() throws Exception {
+        Path publicCapDir = temp.resolve("concurrent-public-cap");
+        server.stop();
+        server = GalleryServer.start(config(publicCapDir, 5, 2, 2, 262144, 768), mojang, clock);
+        String ada = signIn("Ada", ADA);
+
+        Response warmup = send("POST", "/v1/cosmetics", modelBody("Warmup", "hat"), ada);
+        assertEquals(201, warmup.status);
+
+        List<Response> burst = publishBurst(ada, 16, "Burst");
+        long created = burst.stream().filter(r -> r.status == 201).count();
+        long rejected = burst.stream().filter(r -> r.status == 409).count();
+        assertEquals(1, created);
+        assertEquals(15, rejected);
+        for (Response response : burst) {
+            if (response.status == 409) {
+                assertEquals("limit_reached", response.json.get("error").asText());
+                assertEquals("This player already has 2 public cosmetics. Take one down first.",
+                        response.json.get("message").asText());
+            }
+        }
+        assertEquals(2, countStoredCosmeticFiles(publicCapDir));
+        Response listed = send("GET", "/v1/cosmetics", null, null);
+        assertEquals(2, listed.json.get("items").size());
+
+        Path recordCapDir = temp.resolve("concurrent-record-cap");
+        server.stop();
+        server = GalleryServer.start(config(recordCapDir, 5, 5, 2, 262144, 768), mojang, clock);
+        ada = signIn("Ada", ADA);
+
+        Response initial = send("POST", "/v1/cosmetics", modelBody("Initial", "hat"), ada);
+        assertEquals(201, initial.status);
+        String initialId = initial.json.get("id").asText();
+        Response takenDown = send("POST", "/v1/cosmetics/" + initialId + "/takedown", "{}", ada);
+        assertEquals(200, takenDown.status);
+
+        List<Response> recordBurst = publishBurst(ada, 16, "RecordBurst");
+        long recordCreated = recordBurst.stream().filter(r -> r.status == 201).count();
+        long recordRejected = recordBurst.stream().filter(r -> r.status == 409).count();
+        assertEquals(1, recordCreated);
+        assertEquals(15, recordRejected);
+        for (Response response : recordBurst) {
+            if (response.status == 409) {
+                assertEquals("limit_reached", response.json.get("error").asText());
+                assertEquals("This player has reached the stored cosmetic limit. The gallery stays free; the cap is only there to bound disk use.",
+                        response.json.get("message").asText());
+            }
+        }
+        assertEquals(2, countStoredCosmeticFiles(recordCapDir));
+    }
+
+    private List<Response> publishBurst(String token, int threads, String prefix) throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CyclicBarrier barrier = new CyclicBarrier(threads);
+        try {
+            List<Future<Response>> futures = new ArrayList<>(threads);
+            for (int i = 0; i < threads; i++) {
+                final int index = i;
+                futures.add(pool.submit(() -> {
+                    barrier.await(10, TimeUnit.SECONDS);
+                    return send("POST", "/v1/cosmetics", modelBody(prefix + " " + index, "hat"), token);
+                }));
+            }
+            List<Response> responses = new ArrayList<>(threads);
+            for (Future<Response> future : futures) {
+                responses.add(future.get(15, TimeUnit.SECONDS));
+            }
+            return responses;
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private static long countStoredCosmeticFiles(Path dataDir) throws Exception {
+        try (Stream<Path> files = Files.list(dataDir.resolve("cosmetics"))) {
+            return files.filter(path -> path.getFileName().toString().endsWith(".json")).count();
+        }
+    }
+
     private String signIn(String name, String rawUuid) throws Exception {
         Response challenge = send("POST", "/v1/session/challenges", null, null);
         assertEquals(201, challenge.status);
@@ -324,12 +411,16 @@ class GalleryServerTest {
     }
 
     private static GalleryConfig config(Path data, int reports, int perPlayer, int maxBytes, int triangles) {
+        return config(data, reports, perPlayer, 48, maxBytes, triangles);
+    }
+
+    private static GalleryConfig config(Path data, int reports, int maxPublicPerPlayer, int maxRecordsPerPlayer, int maxBytes, int triangles) {
         return new GalleryConfig(
                 "127.0.0.1",
                 0,
                 data,
                 URI.create("http://127.0.0.1:9"),
-                new GalleryConfig.Limits(maxBytes, 64, triangles, 4, 128, 65536, perPlayer, 48),
+                new GalleryConfig.Limits(maxBytes, 64, triangles, 4, 128, 65536, maxPublicPerPlayer, maxRecordsPerPlayer),
                 reports,
                 Duration.ofHours(12),
                 Duration.ofSeconds(90)
