@@ -5,6 +5,7 @@ import dev.quarkos.cosmetics.gallery.ApiException;
 import dev.quarkos.cosmetics.gallery.GalleryConfig;
 import dev.quarkos.cosmetics.gallery.Ids;
 import dev.quarkos.cosmetics.gallery.Slots;
+import dev.quarkos.cosmetics.gallery.store.CosmeticSummary;
 import dev.quarkos.cosmetics.gallery.store.GalleryStore;
 import dev.quarkos.cosmetics.gallery.store.StoredCosmetic;
 import dev.quarkos.cosmetics.gallery.store.StoredEquipment;
@@ -139,15 +140,16 @@ public final class GalleryService {
             }
         }
         List<Map<String, Object>> matches = new ArrayList<>();
-        for (StoredCosmetic cosmetic : store.allCosmetics()) {
+        for (CosmeticSummary cosmetic : store.allCosmeticSummaries()) {
             if (!"public".equals(cosmetic.status())) {
                 continue;
             }
             if (slot != null && !slot.isBlank() && !slot.equals(cosmetic.slot())) {
                 continue;
             }
+            String description = cosmetic.description() == null ? "" : cosmetic.description();
             if (!needle.isEmpty() && !cosmetic.name().toLowerCase(Locale.ROOT).contains(needle)
-                    && !cosmetic.description().toLowerCase(Locale.ROOT).contains(needle)) {
+                    && !description.toLowerCase(Locale.ROOT).contains(needle)) {
                 continue;
             }
             matches.add(summary(cosmetic));
@@ -349,10 +351,14 @@ public final class GalleryService {
     }
 
     private boolean stillPublic(String id) {
-        return store.findCosmetic(id).map(cosmetic -> "public".equals(cosmetic.status())).orElse(false);
+        return store.findCosmeticSummary(id).map(cosmetic -> "public".equals(cosmetic.status())).orElse(false);
     }
 
     private static Map<String, Object> summary(StoredCosmetic cosmetic) {
+        return summary(CosmeticSummary.from(cosmetic));
+    }
+
+    private static Map<String, Object> summary(CosmeticSummary cosmetic) {
         Map<String, Object> author = new LinkedHashMap<>();
         author.put("uuid", cosmetic.authorUuid());
         author.put("name", cosmetic.authorName());
