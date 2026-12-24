@@ -31,6 +31,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * One delivered chick, geometry.chick. Bedrock pixels are scaled by 1/16 once
@@ -51,6 +53,7 @@ public final class Chick {
     /** 1.25 s from the perch to the chest, inside the 1–1.5 s window. */
     private static final float TRAVEL_TICKS = 25f;
     private static final int SIT_AFTER_TICKS = 60;
+    static final int SCAN_INTERVAL_TICKS = 4;
     private static final String LEFT_LEG = "left_leg";
     private static final String RIGHT_LEG = "right_leg";
 
@@ -637,27 +640,30 @@ public final class Chick {
         if (mood.bed != Bed.PERCH) {
             return bedSample(loaded, mood, age);
         }
-        String clip = choose(bound, mood, age);
-        if (mood.clip != null && !mood.clip.equals(clip)) {
-            mood.fromClip = mood.clip;
-            mood.fromTime = mood.time;
-            mood.blendTotal = blendTicks(mood.clip, clip);
-            mood.blendLeft = mood.blendTotal;
+        if (shouldUpdateMood(mood.clip != null, bound.tickCount, mood.lastTick)) {
+            String clip = choose(bound, mood, age);
+            if (mood.clip != null && !mood.clip.equals(clip)) {
+                mood.fromClip = mood.clip;
+                mood.fromTime = mood.time;
+                mood.blendTotal = blendTicks(mood.clip, clip);
+                mood.blendLeft = mood.blendTotal;
+            }
+            if (bound.tickCount != mood.lastTick) {
+                int steps = mood.lastTick < 0 ? 1 : Math.max(1, bound.tickCount - mood.lastTick);
+                mood.lastTick = bound.tickCount;
+                mood.blendLeft = Math.max(0, mood.blendLeft - steps);
+            }
+            mood.clip = clip;
         }
-        if (bound.tickCount != mood.lastTick) {
-            int steps = mood.lastTick < 0 ? 1 : Math.max(1, bound.tickCount - mood.lastTick);
-            mood.lastTick = bound.tickCount;
-            mood.blendLeft = Math.max(0, mood.blendLeft - steps);
-        }
-        mood.clip = clip;
-        mood.time = clock(loaded, mood, clip, age);
+        mood.time = clock(loaded, mood, mood.clip, age);
         float blend = mood.blendTotal <= 0 ? 1f : 1f - mood.blendLeft / (float) mood.blendTotal;
-        return new Sample(clip, mood.time, mood.fromClip, mood.fromTime, blend);
+        return new Sample(mood.clip, mood.time, mood.fromClip, mood.fromTime, blend);
     }
 
     private static String choose(Player player, Mood mood, float age) {
         int tick = player.tickCount;
-        boolean hostile = hostile(player);
+        NearbyScan nearby = scanNearby(player, mood, tick);
+        boolean hostile = nearby.hostile();
         boolean hurt = player.hurtTime > 0;
         boolean moving = moving(player);
         boolean sneaking = player.isShiftKeyDown() || player.isCrouching();
@@ -680,14 +686,15 @@ public final class Chick {
         boolean eating = player.isUsingItem() && player.getUseItem().has(DataComponents.FOOD);
         boolean levelUp = mood.lastLevel >= 0 && player.experienceLevel > mood.lastLevel;
         boolean xp = mood.lastXp >= 0f && player.experienceProgress > mood.lastXp + 0.02f;
-        boolean kill = !mood.sawDeath && deathNearby(player);
+        boolean deathNearby = nearby.deathNearby();
+        boolean kill = !mood.sawDeath && deathNearby;
         if ((eating && !mood.wasEating) || levelUp || xp || kill) {
             start(mood, "happy", age, mood.shakeReady);
         }
         mood.wasEating = eating;
         mood.lastLevel = player.experienceLevel;
         mood.lastXp = player.experienceProgress;
-        mood.sawDeath = deathNearby(player);
+        mood.sawDeath = deathNearby;
         boolean scared = player.fallDistance > 3f
                 || (player.isFallFlying() && player.getDeltaMovement().y < -0.4)
                 || player.isOnFire()
@@ -780,17 +787,59 @@ public final class Chick {
         return dx * dx + dz * dz > 0.0009 || player.isSprinting() || player.isSwimming() || Math.abs(player.xxa) > 0.01f || Math.abs(player.zza) > 0.01f;
     }
 
-    private static boolean hostile(Player player) {
-        AABB box = player.getBoundingBox().inflate(8);
-        return !player.level().getEntitiesOfClass(Monster.class, box, entity -> entity.isAlive() && entity.distanceToSqr(player) <= 64).isEmpty();
+    record NearbyScan(boolean hostile, boolean deathNearby) {
     }
 
-    private static boolean deathNearby(Player player) {
-        AABB box = player.getBoundingBox().inflate(8);
-        for (LivingEntity entity : player.level().getEntitiesOfClass(LivingEntity.class, box, living -> living != player && living.deathTime > 0 && living.deathTime < 5)) {
-            return true;
+    static boolean shouldUpdateMood(boolean hasClip, int tick, int lastTick) {
+        return !hasClip || tick != lastTick;
+    }
+
+    static boolean shouldRefreshScan(int tick, int lastScanTick) {
+        return lastScanTick < 0 || tick < lastScanTick || tick - lastScanTick >= SCAN_INTERVAL_TICKS;
+    }
+
+    static <T> NearbyScan scanEntities(Iterable<T> entities, Predicate<T> isHostile, Predicate<T> isDying) {
+        boolean hostile = false;
+        boolean deathNearby = false;
+        for (T entity : entities) {
+            if (!hostile && isHostile.test(entity)) {
+                hostile = true;
+            }
+            if (!deathNearby && isDying.test(entity)) {
+                deathNearby = true;
+            }
+            if (hostile && deathNearby) {
+                break;
+            }
         }
-        return false;
+        return new NearbyScan(hostile, deathNearby);
+    }
+
+    static NearbyScan scanNearby(Mood mood, int tick, Supplier<NearbyScan> scanner) {
+        if (shouldRefreshScan(tick, mood.lastScanTick)) {
+            NearbyScan result = scanner.get();
+            mood.cachedHostile = result.hostile();
+            mood.cachedDeathNearby = result.deathNearby();
+            mood.lastScanTick = tick;
+        }
+        return new NearbyScan(mood.cachedHostile, mood.cachedDeathNearby);
+    }
+
+    private static NearbyScan scanNearby(Player player, Mood mood, int tick) {
+        return scanNearby(mood, tick, () -> {
+            AABB box = player.getBoundingBox().inflate(8);
+            List<LivingEntity> nearby = player.level().getEntitiesOfClass(
+                    LivingEntity.class,
+                    box,
+                    entity -> entity != player && (
+                            (entity instanceof Monster && entity.isAlive() && entity.distanceToSqr(player) <= 64)
+                                    || (entity.deathTime > 0 && entity.deathTime < 5)
+                    ));
+            return scanEntities(
+                    nearby,
+                    entity -> entity instanceof Monster && entity.isAlive() && entity.distanceToSqr(player) <= 64,
+                    entity -> entity.deathTime > 0 && entity.deathTime < 5);
+        });
     }
 
     private static Map<String, Matrix4f> boneTransforms(Model loaded, Sample sample) {
@@ -1089,7 +1138,7 @@ public final class Chick {
         }
     }
 
-    private static final class Mood {
+    static final class Mood {
         private String clip;
         private String fromClip;
         private double time;
@@ -1116,6 +1165,9 @@ public final class Chick {
         private float lastXp = -1f;
         private boolean wasEating;
         private boolean sawDeath;
+        private int lastScanTick = -1;
+        private boolean cachedHostile;
+        private boolean cachedDeathNearby;
     }
 
     private static final class Model {
