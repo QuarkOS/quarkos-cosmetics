@@ -30,6 +30,12 @@ public final class CosmeticModel {
 
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String[] FACES = {"north", "south", "east", "west", "up", "down"};
+    private static final byte[] PNG_SIGNATURE = new byte[]{
+            (byte) 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a
+    };
+    private static final int MIN_PNG_HEADER_BYTES = 29;
+    private static final int IHDR_CHUNK_LENGTH = 13;
+    private static final int IHDR_CHUNK_TYPE = 0x49484452; // "IHDR"
 
     public final List<Texture> textures;
     public final List<Element> elements;
@@ -166,18 +172,52 @@ public final class CosmeticModel {
         if (bytes.length > 65536) {
             throw new ModelException(path + ".png", "The PNG is larger than 64 KiB.");
         }
-        try {
-            BufferedImage image = ImageIO.read(new ByteArrayInputStream(bytes));
-            if (image == null) {
-                throw new ModelException(path + ".png", "The texture is not a PNG.");
-            }
-            if (image.getWidth() > MAX_EDGE || image.getHeight() > MAX_EDGE) {
-                throw new ModelException(path + ".png", "Textures must be at most 128 pixels on an edge.");
+        String pngPath = path + ".png";
+        PngHeader header = validatePngHeader(bytes, pngPath);
+        try (ByteArrayInputStream in = new ByteArrayInputStream(bytes)) {
+            BufferedImage image = ImageIO.read(in);
+            if (image == null || image.getWidth() != header.width() || image.getHeight() != header.height()) {
+                throw new ModelException(pngPath, "The texture is not a PNG.");
             }
             return new Texture(name, bytes, image.getWidth(), image.getHeight());
         } catch (IOException ex) {
-            throw new ModelException(path + ".png", "The texture is not a PNG.");
+            throw new ModelException(pngPath, "The texture is not a PNG.");
         }
+    }
+
+    private static PngHeader validatePngHeader(byte[] bytes, String path) throws ModelException {
+        if (bytes.length < MIN_PNG_HEADER_BYTES) {
+            throw new ModelException(path, "PNG is truncated.");
+        }
+        for (int i = 0; i < PNG_SIGNATURE.length; i++) {
+            if (bytes[i] != PNG_SIGNATURE[i]) {
+                throw new ModelException(path, "The texture is not a PNG.");
+            }
+        }
+        if (readInt(bytes, 8) != IHDR_CHUNK_LENGTH || readInt(bytes, 12) != IHDR_CHUNK_TYPE) {
+            throw new ModelException(path, "The PNG has an invalid IHDR chunk.");
+        }
+        int width = readInt(bytes, 16);
+        int height = readInt(bytes, 20);
+        if (width < 1 || height < 1 || width > MAX_EDGE || height > MAX_EDGE) {
+            throw new ModelException(path, "Textures must be from 1 to " + MAX_EDGE + " pixels on an edge.");
+        }
+        int bitDepth = bytes[24] & 0xff;
+        int colorType = bytes[25] & 0xff;
+        if (bitDepth != 8 || (colorType != 2 && colorType != 3 && colorType != 6)) {
+            throw new ModelException(path, "PNG must be 8-bit RGB, indexed, or RGBA.");
+        }
+        return new PngHeader(width, height);
+    }
+
+    private static int readInt(byte[] bytes, int offset) {
+        return ((bytes[offset] & 0xff) << 24)
+                | ((bytes[offset + 1] & 0xff) << 16)
+                | ((bytes[offset + 2] & 0xff) << 8)
+                | (bytes[offset + 3] & 0xff);
+    }
+
+    private record PngHeader(int width, int height) {
     }
 
     private static Element readElement(JsonNode node, int index, int textureCount) throws ModelException {
