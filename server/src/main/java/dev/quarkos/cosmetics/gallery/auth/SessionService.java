@@ -98,9 +98,10 @@ public final class SessionService {
         }
         String uuid = Ids.hyphenateMojangId(confirmed.id());
         Instant sessionExpiry = now().plus(sessionTtl);
-        StoredSession session = store.createSession(uuid, confirmed.name(), sessionExpiry);
+        GalleryStore.CreatedSession created = store.createSession(uuid, confirmed.name(), sessionExpiry);
+        StoredSession session = created.session();
         Map<String, Object> response = new LinkedHashMap<>();
-        response.put("token", session.token());
+        response.put("token", created.token());
         response.put("tokenType", "Bearer");
         response.put("uuid", session.uuid());
         response.put("name", session.name());
@@ -130,7 +131,7 @@ public final class SessionService {
     }
 
     public Map<String, Object> signOut(StoredSession session) {
-        store.deleteSession(session.token());
+        store.deleteSessionByHash(session.tokenHash());
         return Map.of("status", "signed_out");
     }
 

@@ -15,12 +15,16 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Stream;
@@ -274,6 +278,73 @@ class GalleryServerTest {
         Response wearing = send("GET", "/v1/equipment/" + ADA, null, null);
         assertEquals(scarf, wearing.json.path("slots").path("body").asText());
         assertTrue(wearing.json.path("slots").path("back").isNull());
+    }
+
+    @Test
+    void hashesSessionTokensEnforcesPermissionsAndSweepsExpiredSessions() throws Exception {
+        Path sessionsDir = temp.resolve("sessions");
+        assertTrue(Files.isDirectory(sessionsDir));
+        if (Files.getFileStore(sessionsDir).supportsFileAttributeView("posix")) {
+            assertEquals(PosixFilePermissions.fromString("rwx------"), Files.getPosixFilePermissions(sessionsDir));
+        }
+
+        // Write an expired canary session file (simulating a legacy plaintext session file)
+        Path expiredCanary = sessionsDir.resolve("expired-canary-token.json");
+        Files.writeString(expiredCanary,
+                "{\"token\":\"expired-canary-token\",\"uuid\":\"" + CAM + "\",\"name\":\"Cam\",\"expiresAt\":\""
+                        + clock.now.minus(Duration.ofMinutes(1)) + "\"}",
+                StandardCharsets.UTF_8);
+        assertTrue(Files.isRegularFile(expiredCanary));
+
+        // New sign-in should sweep the expired canary and store only the SHA-256 hashed filename without raw token
+        String ada = signIn("Ada", ADA);
+        assertFalse(Files.exists(expiredCanary), "Expired canary session should be swept on sign-in");
+
+        String expectedHash = sha256Hex(ada);
+        Path rawPath = sessionsDir.resolve(ada + ".json");
+        Path hashedPath = sessionsDir.resolve(expectedHash + ".json");
+        assertFalse(Files.exists(rawPath), "Raw session token must not be used as filename");
+        assertTrue(Files.isRegularFile(hashedPath), "Hashed session file should exist");
+
+        String content = Files.readString(hashedPath, StandardCharsets.UTF_8);
+        assertFalse(content.contains(ada), "Raw session token must not appear in persisted session JSON");
+        assertNoSecret(sessionsDir, ada);
+
+        if (Files.getFileStore(hashedPath).supportsFileAttributeView("posix")) {
+            assertEquals(PosixFilePermissions.fromString("rw-------"), Files.getPosixFilePermissions(hashedPath));
+        }
+
+        // Sign out deletes the hashed session file and invalidates the token
+        Response signedOut = send("DELETE", "/v1/session", null, ada);
+        assertEquals(200, signedOut.status);
+        assertFalse(Files.exists(hashedPath), "Sign-out should delete the hashed session file");
+        assertEquals(401, send("GET", "/v1/session", null, ada).status);
+
+        // Create a session, advance clock past its 12h TTL, and verify a new sign-in sweeps it
+        String bea = signIn("Bea", BEA);
+        Path beaPath = sessionsDir.resolve(sha256Hex(bea) + ".json");
+        assertTrue(Files.isRegularFile(beaPath));
+
+        clock.now = clock.now.plus(Duration.ofHours(13));
+        String cam = signIn("Cam", CAM);
+        Path camPath = sessionsDir.resolve(sha256Hex(cam) + ".json");
+        assertFalse(Files.exists(beaPath), "Expired session should be swept when another player signs in");
+        assertTrue(Files.isRegularFile(camPath));
+
+        // Advance clock past Cam's TTL and restart server to verify startup sweep
+        clock.now = clock.now.plus(Duration.ofHours(13));
+        server.stop();
+        server = GalleryServer.start(config(temp, 2, 24, 262144, 768), mojang, clock);
+        assertFalse(Files.exists(camPath), "Expired session should be swept on server startup");
+        try (Stream<Path> remaining = Files.list(sessionsDir)) {
+            List<Path> jsonFiles = remaining.filter(p -> p.getFileName().toString().endsWith(".json")).toList();
+            assertTrue(jsonFiles.isEmpty(), "No expired session files should remain after startup sweep");
+        }
+    }
+
+    private static String sha256Hex(String value) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        return HexFormat.of().formatHex(digest.digest(value.getBytes(StandardCharsets.UTF_8)));
     }
 
     private String signIn(String name, String rawUuid) throws Exception {
