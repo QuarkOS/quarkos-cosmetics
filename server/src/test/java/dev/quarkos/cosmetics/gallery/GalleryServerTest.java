@@ -3,11 +3,19 @@ package dev.quarkos.cosmetics.gallery;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.quarkos.cosmetics.gallery.auth.MojangSessions;
+import dev.quarkos.cosmetics.gallery.auth.SessionService;
+import dev.quarkos.cosmetics.gallery.store.GalleryStore;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -21,8 +29,10 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -276,6 +286,158 @@ class GalleryServerTest {
         assertTrue(wearing.json.path("slots").path("back").isNull());
     }
 
+    @Test
+    void rejectsForgedAndExpiredHmacTokensBeforeCallingMojang() throws Exception {
+        clock.now = Instant.parse("2026-10-26T12:00:00.456Z");
+        Response challenge = send("POST", "/v1/session/challenges", null, null);
+        assertEquals(201, challenge.status);
+        String serverId = challenge.json.get("serverId").asText();
+        Instant expiresAt = Instant.parse(challenge.json.get("expiresAt").asText());
+        assertEquals(0, expiresAt.getNano(), "expiresAt must be rounded to whole seconds");
+        assertTrue(Ids.SERVER_ID.matcher(serverId).matches());
+
+        // Verify 4-byte unsigned expiry epoch embedded in serverId matches expiresAt
+        byte[] rawToken = HexFormat.of().parseHex(serverId);
+        long embeddedEpoch = ((long) (rawToken[0] & 0xFF) << 24)
+                | ((long) (rawToken[1] & 0xFF) << 16)
+                | ((long) (rawToken[2] & 0xFF) << 8)
+                | ((long) (rawToken[3] & 0xFF));
+        assertEquals(expiresAt.getEpochSecond(), embeddedEpoch);
+
+        // Forged token: flip a bit in the payload and a bit in the HMAC tag
+        byte[] tamperedPayload = rawToken.clone();
+        tamperedPayload[0] ^= 0x01;
+        String forgedPayloadId = HexFormat.of().formatHex(tamperedPayload);
+        mojang.allow("Ada", forgedPayloadId, ADA);
+
+        byte[] tamperedTag = rawToken.clone();
+        tamperedTag[15] ^= 0x01;
+        String forgedTagId = HexFormat.of().formatHex(tamperedTag);
+        mojang.allow("Ada", forgedTagId, ADA);
+
+        int callsBefore = mojang.calls.get();
+        Response forged1 = send("POST", "/v1/session",
+                "{\"username\":\"Ada\",\"serverId\":\"" + forgedPayloadId + "\"}", null);
+        assertEquals(400, forged1.status);
+        assertEquals("unknown_server_id", forged1.json.get("error").asText());
+
+        Response forged2 = send("POST", "/v1/session",
+                "{\"username\":\"Ada\",\"serverId\":\"" + forgedTagId + "\"}", null);
+        assertEquals(400, forged2.status);
+        assertEquals("unknown_server_id", forged2.json.get("error").asText());
+        assertEquals(callsBefore, mojang.calls.get(), "Forged tokens must not call Mojang hasJoined");
+
+        // Expired token must fail before calling Mojang hasJoined
+        mojang.allow("Ada", serverId, ADA);
+        clock.now = expiresAt;
+        Response expired = send("POST", "/v1/session",
+                "{\"username\":\"Ada\",\"serverId\":\"" + serverId + "\"}", null);
+        assertEquals(400, expired.status);
+        assertEquals("expired_server_id", expired.json.get("error").asText());
+        assertEquals(callsBefore, mojang.calls.get(), "Expired tokens must not call Mojang hasJoined");
+    }
+
+    @Test
+    void consumesChallengeOnlyAfterMojangConfirmationAndRejectsReplay() throws Exception {
+        Response challenge = send("POST", "/v1/session/challenges", null, null);
+        assertEquals(201, challenge.status);
+        String serverId = challenge.json.get("serverId").asText();
+
+        // First attempt before Mojang confirms join -> 401, token NOT consumed
+        Response unconfirmed = send("POST", "/v1/session",
+                "{\"username\":\"Ada\",\"serverId\":\"" + serverId + "\"}", null);
+        assertEquals(401, unconfirmed.status);
+        assertEquals("unauthorized", unconfirmed.json.get("error").asText());
+
+        // Now Mojang confirms join -> 200 succeeds
+        mojang.allow("Ada", serverId, ADA);
+        Response confirmed = send("POST", "/v1/session",
+                "{\"username\":\"Ada\",\"serverId\":\"" + serverId + "\"}", null);
+        assertEquals(200, confirmed.status);
+
+        // Replaying the confirmed serverId is rejected with 400 unknown_server_id without calling Mojang again
+        int callsBeforeReplay = mojang.calls.get();
+        Response replay = send("POST", "/v1/session",
+                "{\"username\":\"Ada\",\"serverId\":\"" + serverId + "\"}", null);
+        assertEquals(400, replay.status);
+        assertEquals("unknown_server_id", replay.json.get("error").asText());
+        assertEquals(callsBeforeReplay, mojang.calls.get(), "Replayed token must not call Mojang again");
+    }
+
+    @Test
+    void perIpRateLimitDoesNotBlockOtherClientsAfter1000Requests() throws Exception {
+        int succeeded = 0;
+        int rateLimited = 0;
+        for (int i = 0; i < 1005; i++) {
+            Response resp = send("POST", "/v1/session/challenges", null, null);
+            if (resp.status == 201) {
+                succeeded++;
+            } else if (resp.status == 429) {
+                assertEquals("too_many_challenges", resp.json.get("error").asText());
+                rateLimited++;
+            } else {
+                throw new AssertionError("Unexpected status: " + resp.status);
+            }
+        }
+        assertEquals(GalleryServer.CHALLENGE_RATE_LIMIT, succeeded);
+        assertEquals(1005 - GalleryServer.CHALLENGE_RATE_LIMIT, rateLimited);
+
+        // Spoofing X-Forwarded-For from the same socket IP must NOT bypass the rate limit
+        HttpRequest spoofed = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + server.port() + "/v1/session/challenges"))
+                .header("X-Forwarded-For", "203.0.113.99")
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+        HttpResponse<String> spoofedResp = http.send(spoofed, HttpResponse.BodyHandlers.ofString());
+        assertEquals(429, spoofedResp.statusCode());
+        assertEquals("too_many_challenges", MAPPER.readTree(spoofedResp.body()).get("error").asText());
+
+        // A separate client IP (127.0.0.2) must still receive HTTP 201 and be able to sign in
+        Response victim = sendFromLocalAddress("127.0.0.2", "/v1/session/challenges");
+        assertEquals(201, victim.status);
+        String victimServerId = victim.json.get("serverId").asText();
+        assertTrue(Ids.SERVER_ID.matcher(victimServerId).matches());
+        mojang.allow("Bea", victimServerId, BEA);
+        Response victimSession = send("POST", "/v1/session",
+                "{\"username\":\"Bea\",\"serverId\":\"" + victimServerId + "\"}", null);
+        assertEquals(200, victimSession.status);
+
+        // Advancing the clock past the rate-limit window restores access for 127.0.0.1
+        clock.now = clock.now.plus(GalleryServer.CHALLENGE_RATE_WINDOW).plusSeconds(1);
+        Response recovered = send("POST", "/v1/session/challenges", null, null);
+        assertEquals(201, recovered.status);
+    }
+
+    @Test
+    void statelessChallengesHaveNoGlobalCapAndRateLimiterBoundsMemory() throws Exception {
+        GalleryStore store = new GalleryStore(temp.resolve("stateless"), new Jsons(262144));
+        SessionService service = new SessionService(store, mojang, clock, Duration.ofHours(12), Duration.ofSeconds(90));
+        String firstId = null;
+        String lastId = null;
+        for (int i = 0; i < 1100; i++) {
+            Map<String, Object> issued = service.issueChallenge();
+            String id = String.valueOf(issued.get("serverId"));
+            if (i == 0) {
+                firstId = id;
+            }
+            lastId = id;
+        }
+        mojang.allow("Ada", firstId, ADA);
+        mojang.allow("Bea", lastId, BEA);
+        assertEquals("Ada", service.complete(MAPPER.createObjectNode().put("username", "Ada").put("serverId", firstId)).get("name"));
+        assertEquals("Bea", service.complete(MAPPER.createObjectNode().put("username", "Bea").put("serverId", lastId)).get("name"));
+
+        // Verify ChallengeRateLimiter bounds tracked IP entries and evicts expired windows
+        GalleryServer.ChallengeRateLimiter limiter = new GalleryServer.ChallengeRateLimiter(
+                clock, 2, Duration.ofSeconds(60), 16);
+        for (int i = 0; i < 100; i++) {
+            assertTrue(limiter.allow("198.51.100." + i));
+            assertTrue(limiter.trackedIps() <= 16, "Tracked IPs must stay bounded at maxTrackedIps");
+        }
+        clock.now = clock.now.plusSeconds(61);
+        assertTrue(limiter.allow("203.0.113.1"));
+        assertEquals(1, limiter.trackedIps(), "Expired windows must be evicted");
+    }
+
     private String signIn(String name, String rawUuid) throws Exception {
         Response challenge = send("POST", "/v1/session/challenges", null, null);
         assertEquals(201, challenge.status);
@@ -317,6 +479,34 @@ class GalleryServerTest {
         return new Response(response.statusCode(), raw, json);
     }
 
+    private Response sendFromLocalAddress(String localIp, String path) throws Exception {
+        try (Socket socket = new Socket()) {
+            socket.bind(new InetSocketAddress(InetAddress.getByName(localIp), 0));
+            socket.connect(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), server.port()), 5000);
+            OutputStream out = socket.getOutputStream();
+            String request = "POST " + path + " HTTP/1.1\r\n"
+                    + "Host: 127.0.0.1:" + server.port() + "\r\n"
+                    + "Content-Length: 0\r\n"
+                    + "Connection: close\r\n\r\n";
+            out.write(request.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+            String statusLine = reader.readLine();
+            int status = Integer.parseInt(statusLine.split(" ")[1]);
+            String line;
+            while ((line = reader.readLine()) != null && !line.isEmpty()) {
+                // skip headers
+            }
+            StringBuilder body = new StringBuilder();
+            while ((line = reader.readLine()) != null) {
+                body.append(line);
+            }
+            String raw = body.toString();
+            JsonNode json = raw.startsWith("{") ? MAPPER.readTree(raw) : null;
+            return new Response(status, raw, json);
+        }
+    }
+
     private static String modelBody(String name, String slot) {
         return "{\"name\":\"" + name + "\",\"description\":\"handmade\",\"slot\":\"" + slot + "\",\"model\":{"
                 + "\"format\":\"cosmetics-model-1\",\"elements\":[{\"name\":\"cube\",\"from\":[0,0,0],\"to\":[8,8,8],"
@@ -353,6 +543,7 @@ class GalleryServerTest {
 
     private static final class ScriptedMojang implements MojangSessions {
         private final Map<String, Profile> joined = new HashMap<>();
+        private final AtomicInteger calls = new AtomicInteger();
 
         void allow(String username, String serverId, String rawUuid) {
             joined.put(username + "\n" + serverId, new Profile(rawUuid, username));
@@ -360,6 +551,7 @@ class GalleryServerTest {
 
         @Override
         public Optional<Profile> hasJoined(String username, String serverId) {
+            calls.incrementAndGet();
             return Optional.ofNullable(joined.get(username + "\n" + serverId));
         }
     }

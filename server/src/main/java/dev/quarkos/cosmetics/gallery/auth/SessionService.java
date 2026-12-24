@@ -6,12 +6,17 @@ import dev.quarkos.cosmetics.gallery.Ids;
 import dev.quarkos.cosmetics.gallery.store.GalleryStore;
 import dev.quarkos.cosmetics.gallery.store.StoredSession;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -25,7 +30,12 @@ import java.util.concurrent.ConcurrentHashMap;
  * A serverId this process did not issue is rejected. The Minecraft access token is never accepted.
  */
 public final class SessionService {
-    static final int MAX_OPEN_CHALLENGES = 1000;
+    static final int MAX_REDEEMED_CHALLENGES = 10_000;
+    private static final String HMAC_ALGORITHM = "HmacSHA256";
+    private static final int HMAC_KEY_BYTES = 32;
+    private static final int PAYLOAD_BYTES = 8;
+    private static final int TAG_BYTES = 8;
+    private static final int TOKEN_BYTES = PAYLOAD_BYTES + TAG_BYTES;
     private static final Set<String> SESSION_FIELDS = Set.of("username", "serverId");
 
     private final GalleryStore store;
@@ -34,7 +44,8 @@ public final class SessionService {
     private final Duration sessionTtl;
     private final Duration challengeTtl;
     private final SecureRandom random = new SecureRandom();
-    private final Map<String, Instant> challenges = new ConcurrentHashMap<>();
+    private final SecretKeySpec hmacKey;
+    private final Map<String, Instant> redeemed = new ConcurrentHashMap<>();
 
     public SessionService(GalleryStore store, MojangSessions mojang, Clock clock, Duration sessionTtl, Duration challengeTtl) {
         this.store = store;
@@ -42,18 +53,32 @@ public final class SessionService {
         this.clock = clock;
         this.sessionTtl = sessionTtl;
         this.challengeTtl = challengeTtl;
+        byte[] keyBytes = new byte[HMAC_KEY_BYTES];
+        this.random.nextBytes(keyBytes);
+        this.hmacKey = new SecretKeySpec(keyBytes, HMAC_ALGORITHM);
     }
 
     public Map<String, Object> issueChallenge() {
-        sweep();
-        if (challenges.size() >= MAX_OPEN_CHALLENGES) {
-            throw new ApiException(429, "too_many_challenges", "Too many open sign-in challenges. Try again shortly.");
+        Instant expiresAt = now().plus(challengeTtl).truncatedTo(ChronoUnit.SECONDS);
+        long expiryEpoch = expiresAt.getEpochSecond();
+        if (expiryEpoch < 0 || expiryEpoch > 0xFFFFFFFFL) {
+            throw new IllegalStateException("Challenge expiry is outside the 32-bit unsigned epoch range.");
         }
-        byte[] bytes = new byte[16];
-        random.nextBytes(bytes);
-        String serverId = HexFormat.of().formatHex(bytes);
-        Instant expiresAt = now().plus(challengeTtl);
-        challenges.put(serverId, expiresAt);
+        byte[] payload = new byte[PAYLOAD_BYTES];
+        payload[0] = (byte) (expiryEpoch >>> 24);
+        payload[1] = (byte) (expiryEpoch >>> 16);
+        payload[2] = (byte) (expiryEpoch >>> 8);
+        payload[3] = (byte) expiryEpoch;
+        byte[] nonce = new byte[4];
+        random.nextBytes(nonce);
+        System.arraycopy(nonce, 0, payload, 4, 4);
+
+        byte[] tag = hmacTag(payload);
+        byte[] token = new byte[TOKEN_BYTES];
+        System.arraycopy(payload, 0, token, 0, PAYLOAD_BYTES);
+        System.arraycopy(tag, 0, token, PAYLOAD_BYTES, TAG_BYTES);
+        String serverId = HexFormat.of().formatHex(token);
+
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("serverId", serverId);
         body.put("expiresAt", expiresAt.toString());
@@ -75,14 +100,25 @@ public final class SessionService {
             throw new ApiException(400, "unknown_server_id",
                     "This serverId was not issued here. Request one from this service. Do not reuse another service's serverId.");
         }
-        Instant expiry = challenges.get(serverId);
-        if (expiry == null) {
+        byte[] token = HexFormat.of().parseHex(serverId);
+        byte[] payload = Arrays.copyOfRange(token, 0, PAYLOAD_BYTES);
+        byte[] actualTag = Arrays.copyOfRange(token, PAYLOAD_BYTES, TOKEN_BYTES);
+        byte[] expectedTag = hmacTag(payload);
+        if (!MessageDigest.isEqual(expectedTag, actualTag)) {
             throw new ApiException(400, "unknown_server_id",
                     "This serverId is not an open challenge from this service.");
         }
+        long expiryEpoch = ((long) (payload[0] & 0xFF) << 24)
+                | ((long) (payload[1] & 0xFF) << 16)
+                | ((long) (payload[2] & 0xFF) << 8)
+                | ((long) (payload[3] & 0xFF));
+        Instant expiry = Instant.ofEpochSecond(expiryEpoch);
         if (!expiry.isAfter(now())) {
-            challenges.remove(serverId, expiry);
             throw new ApiException(400, "expired_server_id", "That serverId expired. Request another.");
+        }
+        sweep();
+        if (redeemed.containsKey(serverId)) {
+            throw new ApiException(400, "unknown_server_id", "This serverId was already used.");
         }
         Optional<MojangSessions.Profile> profile = mojang.hasJoined(username, serverId);
         if (profile.isEmpty()) {
@@ -93,7 +129,14 @@ public final class SessionService {
         if (!username.equalsIgnoreCase(confirmed.name())) {
             throw new ApiException(401, "unauthorized", "Mojang confirmed a different player than the username sent here.");
         }
-        if (!challenges.remove(serverId, expiry)) {
+        sweep();
+        if (redeemed.containsKey(serverId)) {
+            throw new ApiException(400, "unknown_server_id", "This serverId was already used.");
+        }
+        if (redeemed.size() >= MAX_REDEEMED_CHALLENGES) {
+            throw new ApiException(429, "too_many_challenges", "Too many sign-in completions in progress. Try again shortly.");
+        }
+        if (redeemed.putIfAbsent(serverId, expiry) != null) {
             throw new ApiException(400, "unknown_server_id", "This serverId was already used.");
         }
         String uuid = Ids.hyphenateMojangId(confirmed.id());
@@ -156,9 +199,20 @@ public final class SessionService {
         return node.asText();
     }
 
+    private byte[] hmacTag(byte[] payload) {
+        try {
+            Mac mac = Mac.getInstance(HMAC_ALGORITHM);
+            mac.init(hmacKey);
+            byte[] full = mac.doFinal(payload);
+            return Arrays.copyOf(full, TAG_BYTES);
+        } catch (GeneralSecurityException ex) {
+            throw new IllegalStateException("HmacSHA256 unavailable.", ex);
+        }
+    }
+
     private void sweep() {
         Instant current = now();
-        challenges.entrySet().removeIf(entry -> !entry.getValue().isAfter(current));
+        redeemed.entrySet().removeIf(entry -> !entry.getValue().isAfter(current));
     }
 
     private Instant now() {
