@@ -129,7 +129,7 @@ public final class GalleryWork {
     /** The listing contains only metadata. Fetch a model when its card becomes visible. */
     public static void loadPreview(String id) {
         BrowseView view = browseView;
-        if (view.status() != BrowseStatus.READY || ModelLibrary.resolve(id) != null || !PREVIEW_REQUESTS.add(id)) {
+        if (!GalleryClient.isValidCosmeticId(id) || view.status() != BrowseStatus.READY || ModelLibrary.resolve(id) != null || !PREVIEW_REQUESTS.add(id)) {
             return;
         }
         String url = ClientSettings.get().galleryUrl;
@@ -292,7 +292,7 @@ public final class GalleryWork {
             try {
                 GalleryClient client = client();
                 String id = settings.chickGallery.get(perch);
-                if (id == null || id.isBlank()) {
+                if (!GalleryClient.isValidCosmeticId(id)) {
                     ModelLibrary.Resolved resolved = ModelLibrary.resolve(Chick.ID);
                     if (resolved == null || resolved.png() == null) {
                         throw new GalleryException(400, "validation_failed", "The chick model is not loaded.");
@@ -335,7 +335,7 @@ public final class GalleryWork {
                     EquipmentMirror.accept(uuid, equipment);
                     for (Slot slot : Slot.values()) {
                         String id = equipment.id(slot);
-                        if (id != null && !id.isBlank() && ModelLibrary.resolve(id) == null) {
+                        if (GalleryClient.isValidCosmeticId(id) && ModelLibrary.resolve(id) == null) {
                             fetchModel(id);
                         }
                     }
@@ -347,6 +347,9 @@ public final class GalleryWork {
     }
 
     private static void fetchModel(String id) {
+        if (!GalleryClient.isValidCosmeticId(id)) {
+            return;
+        }
         EXEC.execute(() -> {
             try {
                 GalleryClient.Detail detail = client().cosmetic(id);

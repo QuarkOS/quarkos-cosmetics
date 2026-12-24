@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 /**
  * Talks only to this mod's gallery. The Minecraft access token is posted to
@@ -27,6 +28,7 @@ import java.util.UUID;
  */
 public final class GalleryClient {
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final Pattern COSMETIC_ID = Pattern.compile("^[0-9a-f]{32}$");
 
     /** The only place the access token is ever posted. */
     public static final URI MOJANG_JOIN = URI.create("https://sessionserver.mojang.com/session/minecraft/join");
@@ -55,6 +57,10 @@ public final class GalleryClient {
 
     public String baseUrl() {
         return baseUrl;
+    }
+
+    public static boolean isValidCosmeticId(String id) {
+        return id != null && COSMETIC_ID.matcher(id).matches();
     }
 
     public static String normalizeBase(String raw) {
@@ -154,12 +160,19 @@ public final class GalleryClient {
     }
 
     public Detail cosmetic(String id) throws GalleryException, IOException, ModelException {
+        if (!isValidCosmeticId(id)) {
+            throw new GalleryException(400, "validation_failed", "Invalid cosmetic id.");
+        }
         JsonNode body = send("GET", "/v1/cosmetics/" + encode(id), null, null).body;
         JsonNode modelNode = body.get("model");
         if (modelNode == null || modelNode.isNull()) {
             throw new GalleryException(502, "not_found", "The gallery cosmetic did not include a model.");
         }
-        return new Detail(readListed(body), CosmeticModel.parse(modelNode.toString()));
+        Listed listed = readListed(body);
+        if (!id.equals(listed.id())) {
+            throw new GalleryException(502, "validation_failed", "The gallery returned a mismatched cosmetic id.");
+        }
+        return new Detail(listed, CosmeticModel.parse(modelNode.toString()));
     }
 
     public Listed publish(String token, String json) throws GalleryException, IOException {
@@ -196,7 +209,7 @@ public final class GalleryClient {
         JsonNode author = item.get("author");
         String authorName = author != null && author.has("name") ? author.get("name").asText("") : "";
         return new Listed(
-                required(item, "id"),
+                requiredCosmeticId(item, "id"),
                 required(item, "name"),
                 item.path("description").asText(""),
                 required(item, "slot"),
@@ -211,7 +224,20 @@ public final class GalleryClient {
         String[] values = new String[Slot.values().length];
         for (Slot slot : Slot.values()) {
             JsonNode value = slots.get(slot.wire);
-            values[slot.ordinal()] = value == null || value.isNull() ? null : value.asText();
+            if (value == null || value.isNull()) {
+                values[slot.ordinal()] = null;
+            } else if (!value.isTextual()) {
+                throw new GalleryException(502, "validation_failed", "The gallery response contained an invalid cosmetic id for slot " + slot.wire + ".");
+            } else {
+                String raw = value.asText();
+                if (raw.isEmpty()) {
+                    values[slot.ordinal()] = null;
+                } else if (!isValidCosmeticId(raw)) {
+                    throw new GalleryException(502, "validation_failed", "The gallery response contained an invalid cosmetic id for slot " + slot.wire + ".");
+                } else {
+                    values[slot.ordinal()] = raw;
+                }
+            }
         }
         JsonNode name = body.get("playerName");
         return new Equipment(
@@ -278,6 +304,14 @@ public final class GalleryClient {
         if (json.contains("\"accessToken\"") || json.contains("\"access_token\"") || json.contains("\"password\"")) {
             throw new GalleryException(400, "access_token_rejected", "Refusing to send an access token to the gallery.");
         }
+    }
+
+    private static String requiredCosmeticId(JsonNode node, String field) throws GalleryException {
+        String id = required(node, field);
+        if (!isValidCosmeticId(id)) {
+            throw new GalleryException(502, "validation_failed", "The gallery response contained an invalid cosmetic id.");
+        }
+        return id;
     }
 
     private static String required(JsonNode node, String field) throws GalleryException {

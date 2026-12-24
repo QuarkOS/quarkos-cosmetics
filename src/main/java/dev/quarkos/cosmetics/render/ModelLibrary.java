@@ -1,6 +1,7 @@
 package dev.quarkos.cosmetics.render;
 
 import com.mojang.blaze3d.platform.NativeImage;
+import dev.quarkos.cosmetics.gallery.GalleryClient;
 import dev.quarkos.cosmetics.model.CosmeticModel;
 import dev.quarkos.cosmetics.model.Slot;
 import net.minecraft.client.Minecraft;
@@ -99,11 +100,19 @@ public final class ModelLibrary {
     }
 
     public static void remember(String id, String name, String description, Slot slot, CosmeticModel model) {
-        if (model.textures.isEmpty()) {
+        if (!GalleryClient.isValidCosmeticId(id)) {
+            LOGGER.warn("Ignoring gallery cosmetic with invalid id: {}", id);
+            return;
+        }
+        if (model == null || model.textures.isEmpty()) {
+            return;
+        }
+        Identifier location = Identifier.tryBuild("quarkos_cosmetics", "textures/gallery/" + id + ".png");
+        if (location == null) {
+            LOGGER.warn("Ignoring gallery cosmetic with invalid texture location for id: {}", id);
             return;
         }
         CosmeticModel.Texture texture = model.textures.get(0);
-        Identifier location = Identifier.fromNamespaceAndPath("quarkos_cosmetics", "textures/gallery/" + id + ".png");
         register(location, texture.png());
         Resolved resolved = new Resolved(id, name, description, slot, model, location,
                 texture.width(), texture.height(), texture.png(), null);

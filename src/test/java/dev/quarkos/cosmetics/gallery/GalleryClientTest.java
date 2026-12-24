@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpServer;
 import dev.quarkos.cosmetics.model.CosmeticModel;
 import dev.quarkos.cosmetics.model.Slot;
+import dev.quarkos.cosmetics.render.ModelLibrary;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
@@ -25,6 +26,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class GalleryClientTest {
@@ -112,6 +115,161 @@ class GalleryClientTest {
     void baseUrlDropsATrailingVersionPrefix() {
         assertEquals("http://127.0.0.1:39221", GalleryClient.normalizeBase("http://127.0.0.1:39221/v1/"));
         assertEquals("http://127.0.0.1:39221", GalleryClient.normalizeBase("http://127.0.0.1:39221/"));
+    }
+
+    @Test
+    void cosmeticRejectsInvalidAndMismatchedIds() throws Exception {
+        String validId = "0123456789abcdef0123456789abcdef";
+        String otherValidId = "fedcba9876543210fedcba9876543210";
+        JsonNode modelNode = json.readTree(publishable("Straw hat", "Paper.", Slot.HAT)).get("model");
+        java.util.concurrent.atomic.AtomicReference<String> returnedId = new java.util.concurrent.atomic.AtomicReference<>();
+        startCustomGallery((exchange, path, body) -> {
+            ObjectNode detail = summary(new Stored(returnedId.get(), "Straw hat", "Paper.", Slot.HAT.wire, "Ada",
+                    "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", modelNode));
+            detail.set("model", modelNode);
+            write(exchange, 200, detail.toString());
+        });
+        GalleryClient client = new GalleryClient(galleryUrl());
+
+        returnedId.set("INVALID_UPPERCASE_ID");
+        GalleryException uppercase = assertThrows(GalleryException.class, () -> client.cosmetic(validId));
+        assertEquals(502, uppercase.status);
+        assertEquals("validation_failed", uppercase.error);
+
+        returnedId.set("../custom");
+        GalleryException pathLike = assertThrows(GalleryException.class, () -> client.cosmetic(validId));
+        assertEquals(502, pathLike.status);
+        assertEquals("validation_failed", pathLike.error);
+
+        returnedId.set(otherValidId);
+        GalleryException mismatched = assertThrows(GalleryException.class, () -> client.cosmetic(validId));
+        assertEquals(502, mismatched.status);
+        assertEquals("validation_failed", mismatched.error);
+
+        GalleryException badRequestUppercase = assertThrows(GalleryException.class, () -> client.cosmetic("INVALID_UPPERCASE_ID"));
+        assertEquals("validation_failed", badRequestUppercase.error);
+
+        GalleryException badRequestPath = assertThrows(GalleryException.class, () -> client.cosmetic("../custom"));
+        assertEquals("validation_failed", badRequestPath.error);
+    }
+
+    @Test
+    void listRejectsInvalidIds() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<String> returnedId = new java.util.concurrent.atomic.AtomicReference<>();
+        startCustomGallery((exchange, path, body) -> {
+            ObjectNode page = json.createObjectNode();
+            var items = page.putArray("items");
+            items.add(summary(new Stored(returnedId.get(), "Lantern", "Paper.", Slot.HAT.wire, "Ada",
+                    "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", null)));
+            page.putNull("nextCursor");
+            write(exchange, 200, page.toString());
+        });
+        GalleryClient client = new GalleryClient(galleryUrl());
+
+        returnedId.set("INVALID_UPPERCASE_ID");
+        GalleryException uppercase = assertThrows(GalleryException.class, () -> client.list("", Slot.HAT, null, 20));
+        assertEquals(502, uppercase.status);
+        assertEquals("validation_failed", uppercase.error);
+
+        returnedId.set("../custom");
+        GalleryException pathLike = assertThrows(GalleryException.class, () -> client.list("", Slot.HAT, null, 20));
+        assertEquals(502, pathLike.status);
+        assertEquals("validation_failed", pathLike.error);
+    }
+
+    @Test
+    void publishRejectsInvalidIds() throws Exception {
+        String payload = publishable("Lantern", "Paper.", Slot.HAT);
+        java.util.concurrent.atomic.AtomicReference<String> returnedId = new java.util.concurrent.atomic.AtomicReference<>();
+        startCustomGallery((exchange, path, body) -> {
+            ObjectNode item = summary(new Stored(returnedId.get(), "Lantern", "Paper.", Slot.HAT.wire, "Ada",
+                    "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", null));
+            write(exchange, 201, item.toString());
+        });
+        GalleryClient client = new GalleryClient(galleryUrl());
+
+        returnedId.set("INVALID_UPPERCASE_ID");
+        GalleryException uppercase = assertThrows(GalleryException.class, () -> client.publish("gallery-Ada", payload));
+        assertEquals(502, uppercase.status);
+        assertEquals("validation_failed", uppercase.error);
+
+        returnedId.set("../custom");
+        GalleryException pathLike = assertThrows(GalleryException.class, () -> client.publish("gallery-Ada", payload));
+        assertEquals(502, pathLike.status);
+        assertEquals("validation_failed", pathLike.error);
+    }
+
+    @Test
+    void equipmentRejectsInvalidIdsAndAllowsEmptyOrNullSlots() throws Exception {
+        String validId = "0123456789abcdef0123456789abcdef";
+        java.util.concurrent.atomic.AtomicReference<String> hatSlot = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<String> tailSlot = new java.util.concurrent.atomic.AtomicReference<>();
+        startCustomGallery((exchange, path, body) -> {
+            ObjectNode node = json.createObjectNode();
+            node.put("playerUuid", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+            node.put("playerName", "Ada");
+            ObjectNode slotNode = node.putObject("slots");
+            for (Slot slot : Slot.values()) {
+                if (slot == Slot.HAT && hatSlot.get() != null) {
+                    slotNode.put(slot.wire, hatSlot.get());
+                } else if (slot == Slot.TAIL && tailSlot.get() != null) {
+                    slotNode.put(slot.wire, tailSlot.get());
+                } else {
+                    slotNode.putNull(slot.wire);
+                }
+            }
+            write(exchange, 200, node.toString());
+        });
+        GalleryClient client = new GalleryClient(galleryUrl());
+
+        hatSlot.set("INVALID_UPPERCASE_ID");
+        tailSlot.set(null);
+        GalleryException uppercase = assertThrows(GalleryException.class,
+                () -> client.equipment("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"));
+        assertEquals(502, uppercase.status);
+        assertEquals("validation_failed", uppercase.error);
+
+        hatSlot.set("../custom");
+        GalleryException pathLike = assertThrows(GalleryException.class,
+                () -> client.equipment("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"));
+        assertEquals(502, pathLike.status);
+        assertEquals("validation_failed", pathLike.error);
+
+        hatSlot.set(validId);
+        tailSlot.set("");
+        GalleryClient.Equipment valid = client.equipment("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+        assertEquals(validId, valid.id(Slot.HAT));
+        assertNull(valid.id(Slot.TAIL));
+        assertNull(valid.id(Slot.BACK));
+    }
+
+    @Test
+    void modelLibraryRememberIgnoresInvalidIds() throws Exception {
+        JsonNode modelNode = json.readTree(publishable("Straw hat", "Paper.", Slot.HAT)).get("model");
+        CosmeticModel model = CosmeticModel.parse(modelNode.toString());
+
+        ModelLibrary.remember("INVALID_UPPERCASE_ID", "Bad", "Desc", Slot.HAT, model);
+        ModelLibrary.remember("../custom", "Bad", "Desc", Slot.HAT, model);
+        ModelLibrary.remember(null, "Bad", "Desc", Slot.HAT, model);
+        ModelLibrary.remember("", "Bad", "Desc", Slot.HAT, model);
+
+        assertNull(ModelLibrary.resolve("INVALID_UPPERCASE_ID"));
+        assertNull(ModelLibrary.resolve("../custom"));
+    }
+
+    @FunctionalInterface
+    private interface MockHandler {
+        void handle(com.sun.net.httpserver.HttpExchange exchange, String path, String body) throws IOException;
+    }
+
+    private void startCustomGallery(MockHandler handler) throws IOException {
+        gallery = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        gallery.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            handler.handle(exchange, path, body);
+        });
+        gallery.start();
     }
 
     private GalleryClient client() throws IOException {
