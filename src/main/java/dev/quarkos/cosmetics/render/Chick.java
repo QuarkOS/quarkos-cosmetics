@@ -29,6 +29,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 
@@ -252,11 +253,54 @@ public final class Chick {
         pose.scale(1f / 16f, 1f / 16f, 1f / 16f);
     }
 
+    private static boolean isHarness() {
+        return Boolean.getBoolean("quarkos_cosmetics.harness");
+    }
+
+    private static boolean shouldLogDraws() {
+        return shouldLogDraws(LOGGER);
+    }
+
+    static boolean shouldLogDraws(Logger logger) {
+        return isHarness() || logger.isDebugEnabled();
+    }
+
+    private static void logDraw(Logger logger, String message, Object... args) {
+        if (isHarness()) {
+            logger.info(message, args);
+        } else if (logger.isDebugEnabled()) {
+            logger.debug(message, args);
+        }
+    }
+
+    static void resetDrawTracking() {
+        drawPlayer = null;
+        drawAge = Float.NaN;
+        drawSubmits = 0;
+        drawPaints = 0;
+        drawTick = -1;
+        drawSlot = "";
+        drawChest = false;
+        loggedSecond = false;
+    }
+
     private static void noteSubmit(Slot slot, float age, boolean chest) {
+        noteSubmit(LOGGER, slot, age, chest);
+    }
+
+    static void noteSubmit(Logger logger, Slot slot, float age, boolean chest) {
+        if (!shouldLogDraws(logger)) {
+            if (drawSubmits != 0 || drawPaints != 0) {
+                resetDrawTracking();
+            }
+            return;
+        }
         UUID id = bound == null ? null : bound.getUUID();
         int tick = bound == null ? -1 : bound.tickCount;
-        if (drawPaints > 0 && (id == null || drawPlayer == null || !id.equals(drawPlayer) || drawAge != age)) {
-            logDraws();
+        if (!Objects.equals(id, drawPlayer) || Float.compare(drawAge, age) != 0) {
+            if (drawPaints > 0) {
+                logDraws(logger);
+            }
             drawSubmits = 0;
             drawPaints = 0;
             loggedSecond = false;
@@ -271,14 +315,14 @@ public final class Chick {
         drawSubmits++;
         if (drawSubmits == 2 && !loggedSecond) {
             loggedSecond = true;
-            LOGGER.info("chick second submit slot={} chest={} firstSlot={} firstChest={} tick={}",
+            logDraw(logger, "chick second submit slot={} chest={} firstSlot={} firstChest={} tick={}",
                     slot.wire, chest, drawSlot, drawChest, tick);
             int shown = 0;
             for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
                 if (!frame.getClassName().startsWith("dev.quarkos")) {
                     continue;
                 }
-                LOGGER.info("chick second at {}", frame);
+                logDraw(logger, "chick second at {}", frame);
                 if (++shown >= 8) {
                     break;
                 }
@@ -287,14 +331,24 @@ public final class Chick {
     }
 
     private static void notePaint(int quads) {
+        notePaint(LOGGER, quads);
+    }
+
+    static void notePaint(Logger logger, int quads) {
+        if (!shouldLogDraws(logger)) {
+            if (drawSubmits != 0 || drawPaints != 0) {
+                resetDrawTracking();
+            }
+            return;
+        }
         drawPaints++;
         if (drawPaints == 2) {
-            LOGGER.info("chick second paint quads={} submits={} tick={}", quads, drawSubmits, drawTick);
+            logDraw(logger, "chick second paint quads={} submits={} tick={}", quads, drawSubmits, drawTick);
         }
     }
 
-    private static void logDraws() {
-        LOGGER.info("chick draws {} player {} tick {}", drawPaints, drawPlayer, drawTick);
+    private static void logDraws(Logger logger) {
+        logDraw(logger, "chick draws {} player {} tick {}", drawPaints, drawPlayer, drawTick);
     }
 
     /** One line each for the head perch, the shoulder perch, the walk, and the chest. */
