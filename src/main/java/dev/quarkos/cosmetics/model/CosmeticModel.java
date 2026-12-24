@@ -1,5 +1,7 @@
 package dev.quarkos.cosmetics.model;
 
+import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -27,8 +29,18 @@ public final class CosmeticModel {
     public static final int MAX_TRIANGLES = 768;
     public static final int MAX_TEXTURES = 4;
     public static final int MAX_EDGE = 128;
+    public static final int MAX_PNG_BYTES = 65536;
+    public static final int MAX_BASE64_CHARS = ((MAX_PNG_BYTES + 2) / 3) * 4;
+    private static final int MAX_JSON_DEPTH = 64;
+    private static final int MAX_JSON_BYTES = 1024 * 1024;
 
-    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final ObjectMapper JSON = new ObjectMapper(JsonFactory.builder()
+            .streamReadConstraints(StreamReadConstraints.builder()
+                    .maxNestingDepth(MAX_JSON_DEPTH)
+                    .maxStringLength(MAX_JSON_BYTES)
+                    .maxDocumentLength(MAX_JSON_BYTES)
+                    .build())
+            .build());
     private static final String[] FACES = {"north", "south", "east", "west", "up", "down"};
 
     public final List<Texture> textures;
@@ -92,7 +104,7 @@ public final class CosmeticModel {
         if (description != null && description.length() > 280) {
             throw new ModelException("description", "Description must be at most 280 characters.");
         }
-        if (png == null || png.length == 0 || png.length > 65536) {
+        if (png == null || png.length == 0 || png.length > MAX_PNG_BYTES) {
             throw new ModelException("model.textures", "The PNG must be present and at most 64 KiB.");
         }
         if (elements.isEmpty()) {
@@ -157,13 +169,16 @@ public final class CosmeticModel {
         if (lower.startsWith("data:image/png;base64,") && comma >= 0) {
             base64 = png.substring(comma + 1);
         }
+        if (base64.length() > MAX_BASE64_CHARS) {
+            throw new ModelException(path + ".png", "The PNG is larger than 64 KiB.");
+        }
         final byte[] bytes;
         try {
             bytes = Base64.getDecoder().decode(base64);
         } catch (IllegalArgumentException ex) {
             throw new ModelException(path + ".png", "The PNG is not valid base64.");
         }
-        if (bytes.length > 65536) {
+        if (bytes.length > MAX_PNG_BYTES) {
             throw new ModelException(path + ".png", "The PNG is larger than 64 KiB.");
         }
         try {

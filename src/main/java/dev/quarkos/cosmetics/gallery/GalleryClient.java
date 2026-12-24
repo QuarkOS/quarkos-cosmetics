@@ -1,5 +1,7 @@
 package dev.quarkos.cosmetics.gallery;
 
+import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -7,10 +9,13 @@ import dev.quarkos.cosmetics.model.CosmeticModel;
 import dev.quarkos.cosmetics.model.ModelException;
 import dev.quarkos.cosmetics.model.Slot;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
+import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
@@ -18,6 +23,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -26,7 +32,17 @@ import java.util.UUID;
  * {@code mojangJoinUrl} a gallery returns is ignored.
  */
 public final class GalleryClient {
-    private static final ObjectMapper JSON = new ObjectMapper();
+    public static final int MAX_RESPONSE_BYTES = 1024 * 1024;
+    private static final int MAX_JSON_DEPTH = 64;
+    private static final int READ_BUFFER_SIZE = 8192;
+
+    private static final ObjectMapper JSON = new ObjectMapper(JsonFactory.builder()
+            .streamReadConstraints(StreamReadConstraints.builder()
+                    .maxNestingDepth(MAX_JSON_DEPTH)
+                    .maxStringLength(MAX_RESPONSE_BYTES)
+                    .maxDocumentLength(MAX_RESPONSE_BYTES)
+                    .build())
+            .build());
 
     /** The only place the access token is ever posted. */
     public static final URI MOJANG_JOIN = URI.create("https://sessionserver.mojang.com/session/minecraft/join");
@@ -103,7 +119,7 @@ public final class GalleryClient {
                 .header("User-Agent", "quarkos_cosmetics/1.1.1")
                 .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
                 .build();
-        HttpResponse<String> response = sendRaw(request);
+        RawResponse response = sendRaw(request);
         int status = response.statusCode();
         if (status != 204 && status != 200) {
             throw new GalleryException(status, "mojang_join_failed", "Mojang join returned " + status + ".");
@@ -239,7 +255,7 @@ public final class GalleryClient {
             builder.header("Content-Type", "application/json");
             builder.method(method, HttpRequest.BodyPublishers.ofString(json));
         }
-        HttpResponse<String> response = sendRaw(builder.build());
+        RawResponse response = sendRaw(builder.build());
         int status = response.statusCode();
         JsonNode body = null;
         if (response.body() != null && !response.body().isBlank()) {
@@ -263,14 +279,49 @@ public final class GalleryClient {
         return new Response(status, body);
     }
 
-    private HttpResponse<String> sendRaw(HttpRequest request) throws GalleryException {
+    private RawResponse sendRaw(HttpRequest request) throws GalleryException {
         try {
-            return http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            HttpResponse<InputStream> response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            try (InputStream stream = response.body()) {
+                long contentLength = parseContentLength(response.headers());
+                if (contentLength > MAX_RESPONSE_BYTES) {
+                    throw new GalleryException(502, "response_too_large",
+                            "The gallery response exceeded the " + MAX_RESPONSE_BYTES + "-byte limit.");
+                }
+                if (stream == null) {
+                    return new RawResponse(response.statusCode(), "");
+                }
+                ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+                byte[] chunk = new byte[READ_BUFFER_SIZE];
+                int total = 0;
+                int read;
+                while ((read = stream.read(chunk)) != -1) {
+                    total += read;
+                    if (total > MAX_RESPONSE_BYTES) {
+                        throw new GalleryException(502, "response_too_large",
+                                "The gallery response exceeded the " + MAX_RESPONSE_BYTES + "-byte limit.");
+                    }
+                    buffer.write(chunk, 0, read);
+                }
+                return new RawResponse(response.statusCode(), buffer.toString(StandardCharsets.UTF_8));
+            }
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             throw new GalleryException(0, "interrupted", "The gallery request was interrupted.");
         } catch (IOException ex) {
             throw new GalleryException(0, "unreachable", "The gallery is not reachable at " + baseUrl + ".");
+        }
+    }
+
+    private static long parseContentLength(HttpHeaders headers) {
+        Optional<String> header = headers.firstValue("Content-Length");
+        if (header.isEmpty()) {
+            return -1L;
+        }
+        try {
+            return Long.parseLong(header.get().trim());
+        } catch (NumberFormatException ex) {
+            return -1L;
         }
     }
 
@@ -290,6 +341,9 @@ public final class GalleryClient {
 
     private static String encode(String value) {
         return URLEncoder.encode(value, StandardCharsets.UTF_8);
+    }
+
+    private record RawResponse(int statusCode, String body) {
     }
 
     private record Response(int status, JsonNode body) {
