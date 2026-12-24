@@ -17,16 +17,25 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.time.Clock;
+import java.time.Duration;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 public final class GalleryServer {
     private static final String WROTE = "gallery.wrote";
+    static final int CHALLENGE_RATE_LIMIT = 30;
+    static final Duration CHALLENGE_RATE_WINDOW = Duration.ofMinutes(1);
+    static final int MAX_TRACKED_CHALLENGE_IPS = 4096;
 
     private final GalleryConfig config;
     private final Jsons json;
     private final SessionService sessions;
     private final GalleryService gallery;
+    private final ChallengeRateLimiter challengeRateLimiter;
     private final byte[] indexHtml;
     private final byte[] openApi;
     private Javalin app;
@@ -36,6 +45,7 @@ public final class GalleryServer {
         this.json = new Jsons(config.limits().maxUploadBytes());
         this.sessions = new SessionService(store, mojang, clock, config.sessionTtl(), config.challengeTtl());
         this.gallery = new GalleryService(store, new ModelValidator(config.limits()), config, clock);
+        this.challengeRateLimiter = new ChallengeRateLimiter(clock, CHALLENGE_RATE_LIMIT, CHALLENGE_RATE_WINDOW, MAX_TRACKED_CHALLENGE_IPS);
         this.indexHtml = resource("/public/index.html");
         this.openApi = resource("/openapi.yaml");
     }
@@ -148,6 +158,10 @@ public final class GalleryServer {
     }
 
     private void challenges(Context ctx) throws IOException {
+        String ip = ctx.ip();
+        if (!challengeRateLimiter.allow(ip == null || ip.isBlank() ? "unknown" : ip)) {
+            throw new ApiException(429, "too_many_challenges", "Too many sign-in challenges from this address. Try again shortly.");
+        }
         byte[] raw = readLimited(ctx, 4096);
         if (raw.length > 0) {
             if (!isJson(ctx.contentType())) {
@@ -274,6 +288,73 @@ public final class GalleryServer {
                 throw new IOException("Missing resource " + name);
             }
             return in.readAllBytes();
+        }
+    }
+
+    static final class ChallengeRateLimiter {
+        private final Clock clock;
+        private final int maxRequests;
+        private final long windowMillis;
+        private final int maxTrackedIps;
+        private final ConcurrentHashMap<String, Window> windows = new ConcurrentHashMap<>();
+        private final AtomicLong lastSweepMillis = new AtomicLong();
+
+        ChallengeRateLimiter(Clock clock, int maxRequests, Duration window, int maxTrackedIps) {
+            this.clock = clock;
+            this.maxRequests = maxRequests;
+            this.windowMillis = Math.max(1L, window.toMillis());
+            this.maxTrackedIps = Math.max(1, maxTrackedIps);
+            this.lastSweepMillis.set(clock.millis());
+        }
+
+        boolean allow(String ip) {
+            long nowMillis = clock.millis();
+            maybeSweep(nowMillis);
+            if (!windows.containsKey(ip) && windows.size() >= maxTrackedIps) {
+                evictExpired(nowMillis);
+                if (windows.size() >= maxTrackedIps) {
+                    evictOne();
+                }
+            }
+            AtomicBoolean allowed = new AtomicBoolean(false);
+            windows.compute(ip, (key, existing) -> {
+                if (existing == null || existing.expiresAtMillis <= nowMillis) {
+                    allowed.set(true);
+                    return new Window(nowMillis + windowMillis, 1);
+                }
+                if (existing.count < maxRequests) {
+                    allowed.set(true);
+                    return new Window(existing.expiresAtMillis, existing.count + 1);
+                }
+                return existing;
+            });
+            return allowed.get();
+        }
+
+        int trackedIps() {
+            return windows.size();
+        }
+
+        private void maybeSweep(long nowMillis) {
+            long previous = lastSweepMillis.get();
+            if (nowMillis - previous >= windowMillis && lastSweepMillis.compareAndSet(previous, nowMillis)) {
+                evictExpired(nowMillis);
+            }
+        }
+
+        private void evictExpired(long nowMillis) {
+            windows.entrySet().removeIf(entry -> entry.getValue().expiresAtMillis <= nowMillis);
+        }
+
+        private void evictOne() {
+            Iterator<Map.Entry<String, Window>> it = windows.entrySet().iterator();
+            if (it.hasNext()) {
+                Map.Entry<String, Window> entry = it.next();
+                windows.remove(entry.getKey(), entry.getValue());
+            }
+        }
+
+        private record Window(long expiresAtMillis, int count) {
         }
     }
 }
