@@ -2,6 +2,7 @@ package dev.quarkos.cosmetics.gallery;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import dev.quarkos.cosmetics.gallery.auth.MojangSessions;
+import dev.quarkos.cosmetics.gallery.auth.RateLimiter;
 import dev.quarkos.cosmetics.gallery.auth.SessionService;
 import dev.quarkos.cosmetics.gallery.catalog.GalleryService;
 import dev.quarkos.cosmetics.gallery.catalog.ModelValidator;
@@ -17,25 +18,37 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 
 public final class GalleryServer {
     private static final String WROTE = "gallery.wrote";
+    static final int CHALLENGE_RATE_LIMIT = 10;
+    static final int SESSION_RATE_LIMIT = 20;
+    static final Duration AUTH_RATE_WINDOW = Duration.ofMinutes(1);
 
     private final GalleryConfig config;
     private final Jsons json;
     private final SessionService sessions;
     private final GalleryService gallery;
+    private final RateLimiter challengeLimiter;
+    private final RateLimiter sessionLimiter;
     private final byte[] indexHtml;
     private final byte[] openApi;
     private Javalin app;
 
     public GalleryServer(GalleryConfig config, GalleryStore store, MojangSessions mojang, Clock clock) throws IOException {
+        this(config, store, new SessionService(store, mojang, clock, config.sessionTtl(), config.challengeTtl()), clock);
+    }
+
+    GalleryServer(GalleryConfig config, GalleryStore store, SessionService sessions, Clock clock) throws IOException {
         this.config = config;
         this.json = new Jsons(config.limits().maxUploadBytes());
-        this.sessions = new SessionService(store, mojang, clock, config.sessionTtl(), config.challengeTtl());
+        this.sessions = sessions;
         this.gallery = new GalleryService(store, new ModelValidator(config.limits()), config, clock);
+        this.challengeLimiter = new RateLimiter(clock, CHALLENGE_RATE_LIMIT, AUTH_RATE_WINDOW);
+        this.sessionLimiter = new RateLimiter(clock, SESSION_RATE_LIMIT, AUTH_RATE_WINDOW);
         this.indexHtml = resource("/public/index.html");
         this.openApi = resource("/openapi.yaml");
     }
@@ -94,7 +107,7 @@ public final class GalleryServer {
             cfg.routes.get("/health", ctx -> writeJson(ctx, 200, Map.of("status", "ok", "service", "cosmetics-gallery")));
             cfg.routes.get("/v1/info", ctx -> writeJson(ctx, 200, gallery.info()));
             cfg.routes.post("/v1/session/challenges", this::challenges);
-            cfg.routes.post("/v1/session", ctx -> writeJson(ctx, 200, sessions.complete(jsonBody(ctx, 4096))));
+            cfg.routes.post("/v1/session", this::completeSession);
             cfg.routes.get("/v1/session", ctx -> {
                 StoredSession session = sessions.require(ctx.header("Authorization"));
                 writeJson(ctx, 200, sessions.whoami(session));
@@ -148,6 +161,9 @@ public final class GalleryServer {
     }
 
     private void challenges(Context ctx) throws IOException {
+        if (!challengeLimiter.tryAcquire(ctx.ip())) {
+            throw new ApiException(429, "rate_limited", "Too many sign-in requests. Try again shortly.");
+        }
         byte[] raw = readLimited(ctx, 4096);
         if (raw.length > 0) {
             if (!isJson(ctx.contentType())) {
@@ -163,6 +179,13 @@ public final class GalleryServer {
             }
         }
         writeJson(ctx, 201, sessions.issueChallenge());
+    }
+
+    private void completeSession(Context ctx) throws IOException {
+        if (!sessionLimiter.tryAcquire(ctx.ip())) {
+            throw new ApiException(429, "rate_limited", "Too many sign-in requests. Try again shortly.");
+        }
+        writeJson(ctx, 200, sessions.complete(jsonBody(ctx, 4096)));
     }
 
     private boolean knownPath(String path) {

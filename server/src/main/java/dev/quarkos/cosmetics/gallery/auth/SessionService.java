@@ -19,6 +19,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
 
 /**
  * Issues a one-time serverId and trades a confirmed Mojang join for a gallery session.
@@ -26,6 +27,8 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class SessionService {
     static final int MAX_OPEN_CHALLENGES = 1000;
+    public static final int DEFAULT_MAX_CHALLENGE_ATTEMPTS = 3;
+    public static final int DEFAULT_MAX_CONCURRENT_MOJANG_CHECKS = 16;
     private static final Set<String> SESSION_FIELDS = Set.of("username", "serverId");
 
     private final GalleryStore store;
@@ -33,15 +36,38 @@ public final class SessionService {
     private final Clock clock;
     private final Duration sessionTtl;
     private final Duration challengeTtl;
+    private final int maxChallengeAttempts;
+    private final Semaphore mojangChecks;
     private final SecureRandom random = new SecureRandom();
-    private final Map<String, Instant> challenges = new ConcurrentHashMap<>();
+    private final Map<String, ChallengeState> challenges = new ConcurrentHashMap<>();
 
     public SessionService(GalleryStore store, MojangSessions mojang, Clock clock, Duration sessionTtl, Duration challengeTtl) {
+        this(store, mojang, clock, sessionTtl, challengeTtl,
+                DEFAULT_MAX_CHALLENGE_ATTEMPTS, DEFAULT_MAX_CONCURRENT_MOJANG_CHECKS);
+    }
+
+    public SessionService(
+            GalleryStore store,
+            MojangSessions mojang,
+            Clock clock,
+            Duration sessionTtl,
+            Duration challengeTtl,
+            int maxChallengeAttempts,
+            int maxConcurrentMojangChecks
+    ) {
+        if (maxChallengeAttempts < 1) {
+            throw new IllegalArgumentException("maxChallengeAttempts must be at least 1");
+        }
+        if (maxConcurrentMojangChecks < 1) {
+            throw new IllegalArgumentException("maxConcurrentMojangChecks must be at least 1");
+        }
         this.store = store;
         this.mojang = mojang;
         this.clock = clock;
         this.sessionTtl = sessionTtl;
         this.challengeTtl = challengeTtl;
+        this.maxChallengeAttempts = maxChallengeAttempts;
+        this.mojangChecks = new Semaphore(maxConcurrentMojangChecks);
     }
 
     public Map<String, Object> issueChallenge() {
@@ -53,7 +79,7 @@ public final class SessionService {
         random.nextBytes(bytes);
         String serverId = HexFormat.of().formatHex(bytes);
         Instant expiresAt = now().plus(challengeTtl);
-        challenges.put(serverId, expiresAt);
+        challenges.put(serverId, new ChallengeState(expiresAt, maxChallengeAttempts));
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("serverId", serverId);
         body.put("expiresAt", expiresAt.toString());
@@ -75,37 +101,43 @@ public final class SessionService {
             throw new ApiException(400, "unknown_server_id",
                     "This serverId was not issued here. Request one from this service. Do not reuse another service's serverId.");
         }
-        Instant expiry = challenges.get(serverId);
-        if (expiry == null) {
-            throw new ApiException(400, "unknown_server_id",
-                    "This serverId is not an open challenge from this service.");
+        if (!mojangChecks.tryAcquire()) {
+            throw new ApiException(503, "mojang_busy", "Too many sign-in checks in progress. Try again shortly.");
         }
-        if (!expiry.isAfter(now())) {
-            challenges.remove(serverId, expiry);
-            throw new ApiException(400, "expired_server_id", "That serverId expired. Request another.");
+        try {
+            ChallengeState claimed = claimChallengeAttempt(serverId);
+            boolean removeChallenge = false;
+            try {
+                Optional<MojangSessions.Profile> profile = mojang.hasJoined(username, serverId);
+                if (profile.isEmpty()) {
+                    throw new ApiException(401, "unauthorized",
+                            "Mojang did not confirm that join. Call sessionserver join from the game, then try this serverId again.");
+                }
+                MojangSessions.Profile confirmed = profile.get();
+                if (!username.equalsIgnoreCase(confirmed.name())) {
+                    removeChallenge = true;
+                    throw new ApiException(401, "unauthorized", "Mojang confirmed a different player than the username sent here.");
+                }
+                removeChallenge = true;
+                if (!challenges.remove(serverId, claimed)) {
+                    throw new ApiException(400, "unknown_server_id", "This serverId was already used.");
+                }
+                String uuid = Ids.hyphenateMojangId(confirmed.id());
+                Instant sessionExpiry = now().plus(sessionTtl);
+                StoredSession session = store.createSession(uuid, confirmed.name(), sessionExpiry);
+                Map<String, Object> response = new LinkedHashMap<>();
+                response.put("token", session.token());
+                response.put("tokenType", "Bearer");
+                response.put("uuid", session.uuid());
+                response.put("name", session.name());
+                response.put("expiresAt", session.expiresAt());
+                return response;
+            } finally {
+                releaseChallengeAttempt(serverId, claimed, removeChallenge);
+            }
+        } finally {
+            mojangChecks.release();
         }
-        Optional<MojangSessions.Profile> profile = mojang.hasJoined(username, serverId);
-        if (profile.isEmpty()) {
-            throw new ApiException(401, "unauthorized",
-                    "Mojang did not confirm that join. Call sessionserver join from the game, then try this serverId again.");
-        }
-        MojangSessions.Profile confirmed = profile.get();
-        if (!username.equalsIgnoreCase(confirmed.name())) {
-            throw new ApiException(401, "unauthorized", "Mojang confirmed a different player than the username sent here.");
-        }
-        if (!challenges.remove(serverId, expiry)) {
-            throw new ApiException(400, "unknown_server_id", "This serverId was already used.");
-        }
-        String uuid = Ids.hyphenateMojangId(confirmed.id());
-        Instant sessionExpiry = now().plus(sessionTtl);
-        StoredSession session = store.createSession(uuid, confirmed.name(), sessionExpiry);
-        Map<String, Object> response = new LinkedHashMap<>();
-        response.put("token", session.token());
-        response.put("tokenType", "Bearer");
-        response.put("uuid", session.uuid());
-        response.put("name", session.name());
-        response.put("expiresAt", session.expiresAt());
-        return response;
     }
 
     public StoredSession require(String authorization) {
@@ -156,12 +188,72 @@ public final class SessionService {
         return node.asText();
     }
 
+    private ChallengeState claimChallengeAttempt(String serverId) {
+        Instant current = now();
+        ChallengeState[] claimed = new ChallengeState[1];
+        ApiException[] failure = new ApiException[1];
+        challenges.compute(serverId, (id, state) -> {
+            if (state == null) {
+                failure[0] = new ApiException(400, "unknown_server_id",
+                        "This serverId is not an open challenge from this service.");
+                return null;
+            }
+            if (!state.expiresAt.isAfter(current)) {
+                failure[0] = new ApiException(400, "expired_server_id", "That serverId expired. Request another.");
+                return null;
+            }
+            if (state.inFlight) {
+                failure[0] = new ApiException(409, "challenge_in_progress",
+                        "A sign-in check for this serverId is already in progress.");
+                return state;
+            }
+            if (state.remainingAttempts <= 0) {
+                failure[0] = new ApiException(400, "unknown_server_id",
+                        "This serverId is not an open challenge from this service.");
+                return null;
+            }
+            state.inFlight = true;
+            state.remainingAttempts--;
+            claimed[0] = state;
+            return state;
+        });
+        if (failure[0] != null) {
+            throw failure[0];
+        }
+        return claimed[0];
+    }
+
+    private void releaseChallengeAttempt(String serverId, ChallengeState claimed, boolean removeChallenge) {
+        Instant current = now();
+        challenges.computeIfPresent(serverId, (id, state) -> {
+            if (state != claimed) {
+                return state;
+            }
+            state.inFlight = false;
+            if (removeChallenge || state.remainingAttempts <= 0 || !state.expiresAt.isAfter(current)) {
+                return null;
+            }
+            return state;
+        });
+    }
+
     private void sweep() {
         Instant current = now();
-        challenges.entrySet().removeIf(entry -> !entry.getValue().isAfter(current));
+        challenges.entrySet().removeIf(entry -> !entry.getValue().inFlight && !entry.getValue().expiresAt.isAfter(current));
     }
 
     private Instant now() {
         return clock.instant().truncatedTo(ChronoUnit.MILLIS);
+    }
+
+    private static final class ChallengeState {
+        final Instant expiresAt;
+        int remainingAttempts;
+        volatile boolean inFlight;
+
+        ChallengeState(Instant expiresAt, int remainingAttempts) {
+            this.expiresAt = expiresAt;
+            this.remainingAttempts = remainingAttempts;
+        }
     }
 }

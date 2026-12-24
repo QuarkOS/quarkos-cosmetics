@@ -3,6 +3,8 @@ package dev.quarkos.cosmetics.gallery;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.quarkos.cosmetics.gallery.auth.MojangSessions;
+import dev.quarkos.cosmetics.gallery.auth.SessionService;
+import dev.quarkos.cosmetics.gallery.store.GalleryStore;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -23,6 +25,12 @@ import java.time.ZoneOffset;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -240,6 +248,177 @@ class GalleryServerTest {
     }
 
     @Test
+    void capsFailedChallengeAttemptsWithoutCallingMojangBeyondLimit() throws Exception {
+        Response challenge = send("POST", "/v1/session/challenges", null, null);
+        assertEquals(201, challenge.status);
+        String serverId = challenge.json.get("serverId").asText();
+        String payload = "{\"username\":\"ProbeUser\",\"serverId\":\"" + serverId + "\"}";
+
+        int limit = SessionService.DEFAULT_MAX_CHALLENGE_ATTEMPTS;
+        for (int i = 0; i < limit; i++) {
+            Response failed = send("POST", "/v1/session", payload, null);
+            assertEquals(401, failed.status);
+        }
+        assertEquals(limit, mojang.calls.get());
+
+        for (int i = 0; i < 2; i++) {
+            Response rejected = send("POST", "/v1/session", payload, null);
+            assertEquals(400, rejected.status);
+            assertEquals("unknown_server_id", rejected.json.get("error").asText());
+        }
+        assertEquals(limit, mojang.calls.get());
+    }
+
+    @Test
+    void removesChallengeImmediatelyOnUsernameMismatch() throws Exception {
+        Response challenge = send("POST", "/v1/session/challenges", null, null);
+        String serverId = challenge.json.get("serverId").asText();
+        mojang.allow("Ada", serverId, ADA, "DifferentPlayer");
+
+        Response mismatch = send("POST", "/v1/session",
+                "{\"username\":\"Ada\",\"serverId\":\"" + serverId + "\"}", null);
+        assertEquals(401, mismatch.status);
+        assertEquals(1, mojang.calls.get());
+
+        Response retry = send("POST", "/v1/session",
+                "{\"username\":\"Ada\",\"serverId\":\"" + serverId + "\"}", null);
+        assertEquals(400, retry.status);
+        assertEquals("unknown_server_id", retry.json.get("error").asText());
+        assertEquals(1, mojang.calls.get());
+    }
+
+    @Test
+    void rejectsConcurrentSameServerIdAndReleasesLockAfterUpstreamFailure() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger calls = new AtomicInteger();
+        MojangSessions flaky = (username, serverId) -> {
+            int call = calls.incrementAndGet();
+            if (call == 1) {
+                entered.countDown();
+                try {
+                    assertTrue(release.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                }
+                throw new ApiException(502, "mojang_unavailable", "Transient upstream error.");
+            }
+            return Optional.of(new MojangSessions.Profile(ADA, username));
+        };
+
+        server.stop();
+        server = GalleryServer.start(config(temp.resolve("inflight"), 2, 24, 262144, 768), flaky, clock);
+
+        Response challenge = send("POST", "/v1/session/challenges", null, null);
+        String serverId = challenge.json.get("serverId").asText();
+        String payload = "{\"username\":\"Ada\",\"serverId\":\"" + serverId + "\"}";
+
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            Future<Response> first = pool.submit(() -> send("POST", "/v1/session", payload, null));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+
+            Response concurrent = send("POST", "/v1/session", payload, null);
+            assertEquals(409, concurrent.status);
+            assertEquals("challenge_in_progress", concurrent.json.get("error").asText());
+            assertEquals(1, calls.get());
+
+            release.countDown();
+            Response failed = first.get(5, TimeUnit.SECONDS);
+            assertEquals(502, failed.status);
+
+            Response retry = send("POST", "/v1/session", payload, null);
+            assertEquals(200, retry.status);
+            assertEquals(2, calls.get());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void boundsConcurrentOutboundMojangChecks() throws Exception {
+        CountDownLatch twoEntered = new CountDownLatch(2);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger calls = new AtomicInteger();
+        MojangSessions slow = (username, serverId) -> {
+            int call = calls.incrementAndGet();
+            if (call <= 2) {
+                twoEntered.countDown();
+                try {
+                    assertTrue(release.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return Optional.of(new MojangSessions.Profile(ADA, username));
+        };
+
+        server.stop();
+        GalleryConfig cfg = config(temp.resolve("bounded"), 2, 24, 262144, 768);
+        GalleryStore store = new GalleryStore(cfg.dataDir(), new Jsons(cfg.limits().maxUploadBytes()));
+        SessionService boundedSessions = new SessionService(
+                store, slow, clock, cfg.sessionTtl(), cfg.challengeTtl(), 3, 2);
+        server = new GalleryServer(cfg, store, boundedSessions, clock);
+        server.start();
+
+        String id1 = send("POST", "/v1/session/challenges", null, null).json.get("serverId").asText();
+        String id2 = send("POST", "/v1/session/challenges", null, null).json.get("serverId").asText();
+        String id3 = send("POST", "/v1/session/challenges", null, null).json.get("serverId").asText();
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<Response> f1 = pool.submit(() -> send("POST", "/v1/session",
+                    "{\"username\":\"Ada\",\"serverId\":\"" + id1 + "\"}", null));
+            Future<Response> f2 = pool.submit(() -> send("POST", "/v1/session",
+                    "{\"username\":\"Ada\",\"serverId\":\"" + id2 + "\"}", null));
+            assertTrue(twoEntered.await(5, TimeUnit.SECONDS));
+
+            Response busy = send("POST", "/v1/session",
+                    "{\"username\":\"Ada\",\"serverId\":\"" + id3 + "\"}", null);
+            assertEquals(503, busy.status);
+            assertEquals("mojang_busy", busy.json.get("error").asText());
+            assertEquals(2, calls.get());
+
+            release.countDown();
+            assertEquals(200, f1.get(5, TimeUnit.SECONDS).status);
+            assertEquals(200, f2.get(5, TimeUnit.SECONDS).status);
+
+            Response third = send("POST", "/v1/session",
+                    "{\"username\":\"Ada\",\"serverId\":\"" + id3 + "\"}", null);
+            assertEquals(200, third.status);
+            assertEquals(3, calls.get());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void rateLimitsSessionChallengeAndCompletionPerClient() throws Exception {
+        for (int i = 0; i < GalleryServer.CHALLENGE_RATE_LIMIT; i++) {
+            Response ok = send("POST", "/v1/session/challenges", null, null);
+            assertEquals(201, ok.status);
+        }
+        Response limitedChallenge = send("POST", "/v1/session/challenges", null, null);
+        assertEquals(429, limitedChallenge.status);
+        assertEquals("rate_limited", limitedChallenge.json.get("error").asText());
+
+        String badPayload = "{\"username\":\"Ada\",\"serverId\":\"0123456789abcdef0123456789abcdef\"}";
+        for (int i = 0; i < GalleryServer.SESSION_RATE_LIMIT; i++) {
+            Response ok = send("POST", "/v1/session", badPayload, null);
+            assertEquals(400, ok.status);
+        }
+        Response limitedSession = send("POST", "/v1/session", badPayload, null);
+        assertEquals(429, limitedSession.status);
+        assertEquals("rate_limited", limitedSession.json.get("error").asText());
+
+        clock.now = clock.now.plus(GalleryServer.AUTH_RATE_WINDOW);
+        assertEquals(201, send("POST", "/v1/session/challenges", null, null).status);
+        assertEquals(400, send("POST", "/v1/session", badPayload, null).status);
+    }
+
+    @Test
     void enforcesUploadAndPolyCaps() throws Exception {
         server.stop();
         server = GalleryServer.start(config(temp.resolve("tight"), 5, 1, 2048, 4), mojang, clock);
@@ -353,13 +532,19 @@ class GalleryServerTest {
 
     private static final class ScriptedMojang implements MojangSessions {
         private final Map<String, Profile> joined = new HashMap<>();
+        private final AtomicInteger calls = new AtomicInteger();
 
         void allow(String username, String serverId, String rawUuid) {
-            joined.put(username + "\n" + serverId, new Profile(rawUuid, username));
+            allow(username, serverId, rawUuid, username);
+        }
+
+        void allow(String username, String serverId, String rawUuid, String confirmedName) {
+            joined.put(username + "\n" + serverId, new Profile(rawUuid, confirmedName));
         }
 
         @Override
         public Optional<Profile> hasJoined(String username, String serverId) {
+            calls.incrementAndGet();
             return Optional.ofNullable(joined.get(username + "\n" + serverId));
         }
     }
